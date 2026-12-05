@@ -1,0 +1,20 @@
+{
+  "name": "huddlr",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Huddlr — browser-based video conferencing",
+  "workspaces": [
+    "client",
+    "server",
+    "e2e"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,client -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w server && npm run build -w client",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w client",
+    "test:e2e": "npm run test -w e2e"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

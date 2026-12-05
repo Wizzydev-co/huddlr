@@ -1,0 +1,13 @@
+{
+  "name": "@huddlr/e2e",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "End-to-end tests driving real Chrome with fake camera/mic devices",
+  "scripts": {
+    "test": "node call.e2e.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^26.0.0"
+  }
+}

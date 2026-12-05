@@ -21,7 +21,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex h-dvh flex-col">
       <header className="flex items-center justify-between border-b border-border bg-surface-raised px-6 py-3">
         <Link to="/" className="text-lg font-semibold tracking-tight">
           <span className="text-accent">Hudd</span>lr
@@ -31,7 +31,7 @@ export default function App() {
           {connected ? "Connected" : "Offline"}
         </span>
       </header>
-      <main className="flex flex-1 flex-col">
+      <main className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/room/:id" element={<Room />} />

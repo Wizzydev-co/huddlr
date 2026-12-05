@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { MicOffIcon } from "./Icons";
+import { HandIcon, MicOffIcon } from "./Icons";
 
 interface VideoTileProps {
   stream: MediaStream | null;
@@ -13,10 +13,17 @@ interface VideoTileProps {
   videoOff?: boolean;
   /** Show a muted-mic badge. */
   audioOff?: boolean;
+  /** Show a raised-hand badge. */
+  handRaised?: boolean;
+  /** Highlight the border: this person is talking. */
+  speaking?: boolean;
+  /** "contain" shows the whole picture (screen shares); "cover" fills the tile (cameras). */
+  fit?: "cover" | "contain";
   /** Output device for this tile's audio ("" = system default), where supported. */
   sinkId?: string;
   /** Text over the avatar while there's no picture yet, e.g. "Connecting…". */
   placeholder?: string;
+  className?: string;
   children?: React.ReactNode;
 }
 
@@ -27,8 +34,12 @@ export default function VideoTile({
   mirrored = false,
   videoOff = false,
   audioOff = false,
+  handRaised = false,
+  speaking = false,
+  fit = "cover",
   sinkId,
   placeholder,
+  className = "aspect-video",
   children,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -49,13 +60,21 @@ export default function VideoTile({
   const hasVideo = !!stream?.getVideoTracks().length && !videoOff;
 
   return (
-    <div className="relative aspect-video overflow-hidden rounded-xl border border-border bg-surface-raised">
+    <div
+      data-tile={label}
+      data-speaking={speaking || undefined}
+      className={`relative overflow-hidden rounded-xl border bg-surface-raised transition-[border-color,box-shadow] duration-200 ${
+        speaking ? "border-accent shadow-[0_0_0_2px_var(--color-accent)]" : "border-border"
+      } ${className}`}
+    >
       <video
         ref={videoRef}
         autoPlay
         playsInline
         muted={muted}
-        className={`h-full w-full object-cover ${mirrored ? "-scale-x-100" : ""} ${hasVideo ? "" : "invisible"}`}
+        className={`h-full w-full ${fit === "contain" ? "bg-black object-contain" : "object-cover"} ${
+          mirrored ? "-scale-x-100" : ""
+        } ${hasVideo ? "" : "invisible"}`}
       />
       {!hasVideo && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
@@ -64,6 +83,12 @@ export default function VideoTile({
           </span>
           {placeholder && <span className="text-sm text-text-muted">{placeholder}</span>}
         </div>
+      )}
+      {handRaised && (
+        <span className="absolute left-2 top-2 flex items-center gap-1 rounded-md bg-amber-400 px-1.5 py-1 text-surface">
+          <HandIcon width={14} height={14} />
+          <span className="sr-only">Hand raised</span>
+        </span>
       )}
       <span className="absolute bottom-2 left-2 flex max-w-[80%] items-center gap-1.5 rounded-md bg-black/60 px-2 py-0.5 text-xs">
         {audioOff && (

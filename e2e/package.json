@@ -8,6 +8,7 @@
     "test": "node call.e2e.mjs"
   },
   "devDependencies": {
-    "puppeteer-core": "^26.0.0"
+    "puppeteer-core": "^26.0.0",
+    "socket.io-client": "^4.8.4"
   }
 }

@@ -5,14 +5,17 @@
  * Run `npm run dev` first, then `npm run test:e2e`.
  *
  * Environment:
- *   E2E_BASE_URL  client URL (default http://localhost:5173)
+ *   E2E_BASE_URL    client URL (default http://localhost:5173)
+ *   E2E_SERVER_URL  signaling server URL (default http://localhost:4000)
  *   CHROME_PATH   Chrome/Chromium/Edge executable (auto-detected if unset)
  *   HEADLESS=0    show the browser windows
  */
 import { existsSync } from "node:fs";
 import puppeteer from "puppeteer-core";
+import { io as connectSocket } from "socket.io-client";
 
 const BASE = (process.env.E2E_BASE_URL ?? "http://localhost:5173").replace(/\/$/, "");
+const SERVER = (process.env.E2E_SERVER_URL ?? "http://localhost:4000").replace(/\/$/, "");
 const CHROME = findChrome();
 // device-count=3: Chrome's second fake camera uses a pixel format WebRTC can't encode,
 // so the tests switch between fake_device_0 and fake_device_2.
@@ -109,7 +112,7 @@ const selectByLabel = (page, kind, label) =>
 const senderLabels = (page) =>
   page.evaluate(() => {
     const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    return pc ? Object.fromEntries(pc.getTransceivers().map((t) => [t.receiver.track.kind, t.sender.track?.label ?? null])) : null;
+    return pc ? Object.fromEntries(pc.getTransceivers().map((t, i) => [["audio", "video", "screen"][i], t.sender.track?.label ?? null])) : null;
   });
 const inbound = (page) =>
   page.evaluate(async () => {
@@ -118,7 +121,7 @@ const inbound = (page) =>
     const out = { audioBytes: 0, frames: 0 };
     (await pc.getStats()).forEach((r) => {
       if (r.type === "inbound-rtp" && r.kind === "audio") out.audioBytes = r.bytesReceived;
-      if (r.type === "inbound-rtp" && r.kind === "video") out.frames = r.framesDecoded ?? 0;
+      if (r.type === "inbound-rtp" && r.kind === "video") out.frames = Math.max(out.frames, r.framesDecoded ?? 0);
     });
     return out;
   });
@@ -127,8 +130,52 @@ await assertServerUp();
 console.log(`Testing ${BASE} with ${CHROME}
 `);
 
+
+// ---------- Server rules, checked over raw Socket.IO ----------
+async function serverChecks() {
+  const open = () =>
+    new Promise((resolve, reject) => {
+      const s = connectSocket(SERVER, { transports: ["websocket"], forceNew: true });
+      s.once("connect", () => resolve(s));
+      s.once("connect_error", reject);
+    });
+  const ask = (s, event, ...args) => new Promise((resolve) => s.emit(event, ...args, resolve));
+  const roomId = `${room}-proto`;
+  const [x, y, z] = await Promise.all([open(), open(), open()]);
+  try {
+    await ask(x, "join-room", { roomId, name: "Xavier", audioEnabled: true, videoEnabled: true });
+    const firstShare = await ask(x, "start-share");
+    const yJoin = await ask(y, "join-room", { roomId, name: "Yolanda", audioEnabled: true, videoEnabled: true });
+    check("Server: a late joiner learns who is presenting", yJoin.ok && yJoin.sharerId === x.id);
+    const secondShare = await ask(y, "start-share");
+    check("Server: only one person can share at a time", firstShare.ok && !secondShare.ok && secondShare.sharerName === "Xavier", JSON.stringify(secondShare));
+
+    const tooLong = await ask(x, "chat-send", { text: "x".repeat(1001) });
+    const empty = await ask(x, "chat-send", { text: "   " });
+    check("Server: rejects empty and over-long chat messages", tooLong.error === "too-long" && empty.error === "empty");
+    let limited = null;
+    for (let i = 0; i < 11; i++) limited = await ask(x, "chat-send", { text: `burst ${i}` });
+    check("Server: rate-limits chat floods", limited.error === "rate-limited");
+
+    const yHand = await ask(y, "set-hand", { raised: true });
+    const yHandAgain = await ask(y, "set-hand", { raised: true });
+    check("Server: raising an already-raised hand keeps its place in line", typeof yHand === "number" && yHand === yHandAgain);
+
+    x.emit("leave-room");
+    await new Promise((r) => setTimeout(r, 200));
+    const zJoin = await ask(z, "join-room", { roomId, name: "Zed", audioEnabled: true, videoEnabled: true });
+    check("Server: presenter leaving frees the share slot", zJoin.ok && zJoin.sharerId === null);
+    const history = await ask(z, "chat-history");
+    check("Server: late joiners get earlier chat messages", history.length === 10 && history[0].senderName === "Xavier", `${history.length} messages`);
+  } finally {
+    [x, y, z].forEach((s) => s.disconnect());
+  }
+}
+
 let browser;
 try {
+  await serverChecks();
+
   browser = await launch(["--use-fake-ui-for-media-stream"]);
   const a = await newPage(browser, "A");
 
@@ -227,7 +274,7 @@ try {
   const sinkId = await selectByLabel(a, "audiooutput", "Fake Audio Output 1");
   const switched = await a.waitForFunction(() => {
     const pc = window.__pcMark;
-    const labels = Object.fromEntries(pc.getTransceivers().map((t) => [t.receiver.track.kind, t.sender.track?.label]));
+    const labels = Object.fromEntries(pc.getTransceivers().map((t, i) => [["audio", "video", "screen"][i], t.sender.track?.label]));
     return labels.video === "fake_device_0" && labels.audio === "Fake Audio Input 2" && labels;
   }, POLL).then((h) => h.jsonValue(), () => null);
   check("Settings switches camera + mic on the live connection", !!switched, JSON.stringify(switched ?? (await senderLabels(a))));
@@ -258,13 +305,13 @@ try {
 
   // ---------- Unplugging the camera ----------
   await a.evaluate(() => {
-    const t = window.__pcMark.getTransceivers().find((x) => x.receiver.track.kind === "video").sender.track;
+    const t = window.__pcMark.getTransceivers()[1].sender.track;
     window.__unplugged = t;
     t.stop();
     t.dispatchEvent(new Event("ended")); // what the browser fires when a device disappears
   });
   const recovered = await a.waitForFunction(() => {
-    const t = window.__pcMark.getTransceivers().find((x) => x.receiver.track.kind === "video").sender.track;
+    const t = window.__pcMark.getTransceivers()[1].sender.track;
     return t && t !== window.__unplugged && t.readyState === "live";
   }, POLL).then(() => true, () => false);
   check("Unplugged camera: falls back to another device, call continues", recovered && (await a.evaluate(() => window.__pcMark.connectionState)) === "connected");
@@ -293,12 +340,144 @@ try {
 
   // ---------- Rejoin, then the other tab closes ----------
   await a.goto(`${BASE}/room/${room}`);
+  // Both tabs share one browser profile, so Bob's saved name replaced Alice's.
+  await a.evaluate(() => localStorage.setItem("huddlr:displayName", "Alice"));
+  await a.reload();
+  await a.waitForFunction(() => document.querySelector("input[autocomplete=name]")?.value === "Alice", POLL);
   await a.waitForFunction(() => document.querySelector("video")?.videoWidth > 0, POLL);
   await a.bringToFront(); await a.click("button[type=submit]");
   const reconnected = await Promise.all([a, b].map((p) =>
     p.waitForFunction(() => document.querySelectorAll("video").length === 2 && window.__pcs.some((pc) => pc.connectionState === "connected"), POLL)
       .then(() => true, () => false)));
   check("Alice can rejoin and both reconnect", reconnected.every(Boolean));
+  // ---------- Collaboration: share while others chat, raise hands and talk ----------
+  const offersBeforeShare = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
+  await a.bringToFront(); await a.click("button[aria-label=Present]");
+  const aPresenting = await a.waitForSelector("::-p-text(You're presenting to everyone)", POLL).then(() => true, () => false);
+  check("Present: sharer sees they're presenting", aPresenting);
+  await b.bringToFront();
+  const bSpotlight = await b.waitForFunction(() => {
+    const tile = document.querySelector("[data-tile=\"Alice's screen\"] video");
+    return document.body.innerText.includes("Alice is presenting") && tile?.videoWidth > 0;
+  }, POLL).then(() => true, () => false);
+  check("Present: others see the shared screen in the spotlight", bSpotlight);
+  const strip = await b.evaluate(() => ["Bob (You)", "Alice"].every((l) => document.querySelector(`[data-tile="${l}"]`)));
+  check("Present: camera tiles move to the side strip", strip);
+  const bShareBtn = await b.$eval("button[aria-label=Present]", (el) => ({ disabled: el.disabled, title: el.title }));
+  check("Present: others can't share at the same time", bShareBtn.disabled && bShareBtn.title === "Alice is presenting", JSON.stringify(bShareBtn));
+  const aSlots = await a.evaluate(() => {
+    const pc = window.__pcs.find((p) => p.connectionState === "connected");
+    const [, cam, scr] = pc.getTransceivers();
+    return { camera: cam.sender.track?.readyState, screen: scr.sender.track?.label ?? null };
+  });
+  check("Present: camera keeps running alongside the screen track", aSlots.camera === "live" && /screen/.test(aSlots.screen ?? ""), JSON.stringify(aSlots));
+
+  // Chat while presenting.
+  await a.bringToFront(); await a.click("button[aria-label=Chat]");
+  await a.waitForSelector("textarea[aria-label=Message]");
+  await a.type("textarea[aria-label=Message]", "Line one");
+  await a.keyboard.down("Shift"); await a.keyboard.press("Enter"); await a.keyboard.up("Shift");
+  const multiline = await a.$eval("textarea[aria-label=Message]", (t) => t.value.includes("\n"));
+  check("Chat: Shift+Enter adds a new line", multiline);
+  await a.type("textarea[aria-label=Message]", "slides at https://example.com/deck.");
+  await a.keyboard.press("Enter");
+  const sent = await a.waitForFunction(() => document.querySelector("[role=log]")?.innerText.includes("slides at"), POLL).then(() => true, () => false);
+  check("Chat: Enter sends the message", sent && (await a.$eval("textarea[aria-label=Message]", (t) => t.value)) === "");
+  const badge = await b.waitForFunction(() => document.querySelector("[data-testid=chat-unread]")?.textContent, POLL).then((h) => h.jsonValue(), () => null);
+  check("Chat: unread badge shows on the closed chat button", badge === "1", `badge ${badge}`);
+  await b.bringToFront(); await b.click("button[aria-label^=Chat]");
+  const received = await b.waitForFunction(() => {
+    const msg = document.querySelector("[role=log] [data-chat-message]");
+    const link = msg?.querySelector("a");
+    return msg && { text: msg.innerText, href: link?.href, target: link?.target, time: !!msg.querySelector("time") };
+  }, POLL).then((h) => h.jsonValue(), () => null);
+  check("Chat: message shows sender name and time", received?.text.startsWith("Alice") && received.time, JSON.stringify(received?.text));
+  check("Chat: links are clickable, trailing punctuation left out", received?.href === "https://example.com/deck" && received.target === "_blank", received?.href);
+  check("Chat: badge clears when the panel opens", !(await b.$("[data-testid=chat-unread]")));
+  for (let i = 1; i <= 8; i++) {
+    // Long enough to wrap, so the log overflows and has to scroll.
+    await a.evaluate((i) => {
+      const box = document.querySelector("textarea[aria-label=Message]");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(box, `message ${i}: ` + "a fairly long line of chat text to fill the panel ".repeat(4));
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    }, i);
+    await a.keyboard.press("Enter");
+  }
+  await b.bringToFront();
+  const scrolled = await b.waitForFunction(() => {
+    const log = document.querySelector("[role=log]");
+    return log.innerText.includes("message 8") && log.scrollHeight > log.clientHeight && log.scrollHeight - log.scrollTop - log.clientHeight < 4;
+  }, POLL).then(() => true, () => false);
+  const scrollInfo = await b.evaluate(() => {
+    const log = document.querySelector("[role=log]");
+    return { scrollHeight: log.scrollHeight, scrollTop: Math.round(log.scrollTop), clientHeight: log.clientHeight, has8: log.innerText.includes("message 8") };
+  });
+  check("Chat: auto-scrolls to the newest message", scrolled, JSON.stringify(scrollInfo));
+
+  // Raise hands: Bob first, then Alice.
+  await b.click("button[aria-label='Raise hand']");
+  await b.waitForFunction(() => document.querySelector("[data-tile='Bob (You)']")?.innerText.includes("Hand raised"), POLL);
+  await sleep(50);
+  await a.bringToFront(); await a.click("button[aria-label='Raise hand']");
+  await a.click("button[aria-label=People]");
+  const order = await a.waitForFunction(() => {
+    const rows = [...document.querySelectorAll("li[data-participant]")];
+    const hands = rows.filter((r) => r.innerText.includes("Hand raised")).map((r) => r.dataset.participant);
+    return hands.length === 2 && hands;
+  }, POLL).then((h) => h.jsonValue(), () => null);
+  check("Hands: people list orders raised hands by time", JSON.stringify(order) === JSON.stringify(["Bob", "Alice"]), JSON.stringify(order));
+  const bobHandOnTile = await a.evaluate(() => document.querySelector("[data-tile=Bob]")?.innerText.includes("Hand raised"));
+  check("Hands: raised hand shows on the tile", bobHandOnTile);
+  const statusIcons = await a.$$eval("li[data-participant]", (rows) => rows.map((r) => r.innerText.replace(/\s+/g, " ")));
+  check("People: lists everyone with mic and camera status", statusIcons.length === 2 && statusIcons.every((t) => /Mic on|Muted/.test(t) && /Camera on|Camera off/.test(t)), JSON.stringify(statusIcons));
+  await a.click("button[aria-label='Lower hand']");
+  const lowered = await a.waitForFunction(() => !document.querySelector("[data-tile='Alice (You)']")?.innerText.includes("Hand raised"), POLL).then(() => true, () => false);
+  const bobStillUp = await b.waitForFunction(() => !document.querySelector("[data-tile=Alice]")?.innerText.includes("Hand raised"), POLL).then(() => true, () => false);
+  check("Hands: lowering updates for everyone; others stay raised", lowered && bobStillUp && (await a.evaluate(() => document.querySelector("[data-tile=Bob]").innerText.includes("Hand raised"))));
+
+  // Active speaker: only one person's mic open at a time.
+  const setMic = async (page, on) => {
+    const label = on ? "Unmute" : "Mute";
+    if (await page.$(`button[aria-label=${label}]`)) { await page.bringToFront(); await page.click(`button[aria-label=${label}]`); }
+  };
+  await setMic(b, false);
+  await setMic(a, true);
+  await b.bringToFront();
+  const aliceSpeaking = await b.waitForFunction(() =>
+    document.querySelector("[data-tile=Alice]")?.dataset.speaking && !document.querySelector("[data-tile='Bob (You)']")?.dataset.speaking, POLL)
+    .then(() => true, () => false);
+  check("Speaker: the talking person's tile is highlighted", aliceSpeaking);
+  await setMic(a, false);
+  await setMic(b, true);
+  await b.bringToFront();
+  const bobSpeaking = await b.waitForFunction(() =>
+    document.querySelector("[data-tile='Bob (You)']")?.dataset.speaking && !document.querySelector("[data-tile=Alice]")?.dataset.speaking, POLL)
+    .then(() => true, () => false);
+  check("Speaker: the highlight moves when someone else talks", bobSpeaking);
+  check("Speaker: still presenting throughout", await b.evaluate(() => document.body.innerText.includes("Alice is presenting")));
+
+  // Stop with the browser's own "Stop sharing" button (it ends the track).
+  await a.evaluate(() => {
+    const pc = window.__pcs.find((p) => p.connectionState === "connected");
+    const t = pc.getTransceivers()[2].sender.track;
+    t.stop();
+    t.dispatchEvent(new Event("ended"));
+  });
+  const aStopped = await a.waitForFunction(() => !document.body.innerText.includes("presenting to everyone"), POLL).then(() => true, () => false);
+  await b.bringToFront();
+  const bStopped = await b.waitForFunction(() => !document.body.innerText.includes("is presenting") && !document.querySelector("[data-tile=\"Alice's screen\"]"), POLL).then(() => true, () => false);
+  check("Stop sharing (browser button): spotlight closes for everyone", aStopped && bStopped);
+  const afterStop = await a.evaluate(() => {
+    const pc = window.__pcs.find((p) => p.connectionState === "connected");
+    const [, cam, scr] = pc.getTransceivers();
+    return { camera: cam.sender.track?.readyState, screen: scr.sender.track };
+  });
+  check("Stop sharing: camera is unaffected", afterStop.camera === "live" && afterStop.screen === null, JSON.stringify(afterStop));
+  const offersAfterShare = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
+  check("Sharing needs no renegotiation", JSON.stringify(offersBeforeShare) === JSON.stringify(offersAfterShare));
+  check("Present: Bob can share once Alice has stopped", !(await b.$eval("button[aria-label=Present]", (el) => el.disabled)));
+
   await b.close();
   const aWaiting = await a.waitForSelector("::-p-text(Waiting for others...)", POLL).then(() => true, () => false);
   check("Closing Bob's tab removes him for Alice", aWaiting);

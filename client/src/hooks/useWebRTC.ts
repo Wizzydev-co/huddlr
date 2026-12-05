@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { MediaKind } from "../lib/media";
-import type { PeerInfo, PeerState, ServerToClientEvents } from "../lib/signaling";
+import type { PeerInfo, PeerState, ServerToClientEvents, ShareResult } from "../lib/signaling";
 import { socket } from "../lib/socket";
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
 
-const KINDS: MediaKind[] = ["audio", "video"];
+/**
+ * Every connection carries exactly these transceivers, in this order (= m-line order on both sides).
+ * Keeping them fixed means any of them can change with replaceTrack and no renegotiation.
+ */
+const ROLES = ["audio", "camera", "screen"] as const;
+type TrackRole = (typeof ROLES)[number];
+const kindOf = (role: TrackRole) => (role === "audio" ? "audio" : "video");
 
 export type CallStatus =
   | "joining" // waiting for the server to admit us
@@ -17,8 +22,10 @@ export type CallStatus =
   | "left";
 
 export interface RemoteParticipant extends PeerInfo {
-  /** Null until their media arrives. */
+  /** Camera + mic. Null until their media arrives. */
   stream: MediaStream | null;
+  /** Their screen-share track (only shows a picture while they're sharing). */
+  screenStream: MediaStream | null;
 }
 
 export interface UseWebRTCOptions {
@@ -27,6 +34,7 @@ export interface UseWebRTCOptions {
   /** Tracks to send. Changing them swaps the track on every connection without renegotiating. */
   audioTrack: MediaStreamTrack | null;
   videoTrack: MediaStreamTrack | null;
+  screenTrack: MediaStreamTrack | null;
   /** What to tell the others (drives their mic/camera-off indicators). */
   audioEnabled: boolean;
   videoEnabled: boolean;
@@ -34,8 +42,19 @@ export interface UseWebRTCOptions {
 
 export interface UseWebRTCResult {
   status: CallStatus;
+  /** Our socket id once joined (identifies us in share/hand state). */
+  selfId: string | null;
   /** Everyone else in the room, in join order. */
   participants: RemoteParticipant[];
+  /** Who is sharing their screen right now, if anyone (may be us). */
+  sharerId: string | null;
+  /** When our hand went up (server time), or null. */
+  handRaisedAt: number | null;
+  /** Ask the server for the room's single screen-share slot. */
+  requestShare: () => Promise<ShareResult>;
+  /** Give the screen-share slot back. */
+  releaseShare: () => void;
+  setHandRaised: (raised: boolean) => void;
   /** Closes every peer connection and tells the server. Safe to call twice. Doesn't stop local media. */
   leave: () => void;
 }
@@ -43,9 +62,13 @@ export interface UseWebRTCResult {
 interface Peer {
   pc: RTCPeerConnection;
   /** Used when the remote side sends tracks without a stream id. */
-  fallbackStream: MediaStream;
+  fallbackStreams: Record<"camera" | "screen", MediaStream>;
   /** ICE candidates that arrived before the remote description was set. */
   pendingCandidates: RTCIceCandidateInit[];
+}
+
+function roleOf(pc: RTCPeerConnection, transceiver: RTCRtpTransceiver): TrackRole | undefined {
+  return ROLES[pc.getTransceivers().indexOf(transceiver)];
 }
 
 /**
@@ -53,15 +76,14 @@ interface Peer {
  *
  * Negotiation: whoever joins sends an offer to every peer already in the room;
  * existing peers only answer. That rule works unchanged for a full mesh.
- *
- * Every connection always carries one audio and one video transceiver, even when
- * the mic or camera is unavailable, so devices can be switched (or the camera turned
- * on and off) with `RTCRtpSender.replaceTrack` and no renegotiation.
  */
 export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
-  const { roomId, audioTrack, videoTrack } = options;
+  const { roomId, audioTrack, videoTrack, screenTrack } = options;
   const [status, setStatus] = useState<CallStatus>("joining");
+  const [selfId, setSelfId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Record<string, RemoteParticipant>>({});
+  const [sharerId, setSharerId] = useState<string | null>(null);
+  const [handRaisedAt, setHandRaisedAt] = useState<number | null>(null);
 
   // Latest options, readable from socket handlers without re-subscribing.
   const latest = useRef(options);
@@ -77,12 +99,16 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     let disposed = false;
     let joinRequested = false;
     const peers = peersRef.current;
-    /** Stream id other peers see our tracks under. Tracks are added per sender, not to this stream. */
-    const outStream = new MediaStream();
-    const trackFor = (kind: MediaKind) => (kind === "audio" ? latest.current.audioTrack : latest.current.videoTrack);
+    /** Stream ids other peers see our tracks under. Tracks are added per sender, not to these streams. */
+    const outStreams = { camera: new MediaStream(), screen: new MediaStream() };
+    const outStreamFor = (role: TrackRole) => (role === "screen" ? outStreams.screen : outStreams.camera);
+    const trackFor = (role: TrackRole) =>
+      role === "audio" ? latest.current.audioTrack : role === "camera" ? latest.current.videoTrack : latest.current.screenTrack;
 
     setStatus("joining");
     setParticipants({});
+    setSharerId(null);
+    setHandRaisedAt(null);
 
     const upsertParticipant = (id: string, patch: Partial<RemoteParticipant>) => {
       setParticipants((prev) => {
@@ -91,7 +117,9 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
           name: "Guest",
           audioEnabled: true,
           videoEnabled: true,
+          handRaisedAt: null,
           stream: null,
+          screenStream: null,
         };
         return { ...prev, [id]: { ...current, ...patch, id } };
       });
@@ -119,12 +147,16 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     const createPeer = (peerId: string, asOfferer: boolean): Peer => {
       removePeer(peerId, true);
       const pc = new RTCPeerConnection(RTC_CONFIG);
-      const peer: Peer = { pc, fallbackStream: new MediaStream(), pendingCandidates: [] };
+      const peer: Peer = {
+        pc,
+        fallbackStreams: { camera: new MediaStream(), screen: new MediaStream() },
+        pendingCandidates: [],
+      };
       peers.set(peerId, peer);
 
       if (asOfferer) {
-        for (const kind of KINDS) {
-          pc.addTransceiver(trackFor(kind) ?? kind, { direction: "sendrecv", streams: [outStream] });
+        for (const role of ROLES) {
+          pc.addTransceiver(trackFor(role) ?? kindOf(role), { direction: "sendrecv", streams: [outStreamFor(role)] });
         }
       }
 
@@ -133,12 +165,15 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       };
 
       pc.ontrack = (event) => {
+        const role = roleOf(pc, event.transceiver);
+        if (!role) return;
+        const group = role === "screen" ? "screen" : "camera";
         let remote = event.streams[0];
         if (!remote) {
-          remote = peer.fallbackStream;
+          remote = peer.fallbackStreams[group];
           if (!remote.getTracks().includes(event.track)) remote.addTrack(event.track);
         }
-        upsertParticipant(peerId, { stream: remote });
+        upsertParticipant(peerId, group === "screen" ? { screenStream: remote } : { stream: remote });
       };
 
       pc.onconnectionstatechange = () => {
@@ -167,12 +202,13 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       try {
         const peer = createPeer(from, false);
         await setRemoteDescription(peer, sdp);
-        // The offer created one transceiver per m-line; send our tracks on them.
+        // The offer created one transceiver per m-line, in ROLES order; send our tracks on them.
         for (const transceiver of peer.pc.getTransceivers()) {
-          const kind = transceiver.receiver.track.kind as MediaKind;
+          const role = roleOf(peer.pc, transceiver);
+          if (!role) continue;
           transceiver.direction = "sendrecv";
-          await transceiver.sender.replaceTrack(trackFor(kind));
-          if ("setStreams" in transceiver.sender) transceiver.sender.setStreams(outStream);
+          await transceiver.sender.replaceTrack(trackFor(role));
+          if ("setStreams" in transceiver.sender) transceiver.sender.setStreams(outStreamFor(role));
         }
         const answer = await peer.pc.createAnswer();
         await peer.pc.setLocalDescription(answer);
@@ -214,6 +250,10 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       removePeer(socketId);
     };
 
+    const onShareChanged: ServerToClientEvents["share-changed"] = ({ sharerId }) => {
+      if (joinedRef.current) setSharerId(sharerId);
+    };
+
     const currentState = (): PeerState => ({
       name: latest.current.name,
       audioEnabled: latest.current.audioEnabled,
@@ -231,6 +271,9 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
           return;
         }
         joinedRef.current = true;
+        setSelfId(socket.id ?? null);
+        setSharerId(result.sharerId);
+        setHandRaisedAt(null);
         setStatus("in-room");
         for (const info of result.peers) {
           upsertParticipant(info.id, info);
@@ -253,6 +296,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     socket.on("user-joined", onUserJoined);
     socket.on("peer-updated", onPeerUpdated);
     socket.on("user-left", onUserLeft);
+    socket.on("share-changed", onShareChanged);
     socket.on("connect", onReconnect);
 
     // If the socket isn't connected yet, onReconnect joins once it is.
@@ -267,9 +311,11 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       socket.off("user-joined", onUserJoined);
       socket.off("peer-updated", onPeerUpdated);
       socket.off("user-left", onUserLeft);
+      socket.off("share-changed", onShareChanged);
       socket.off("connect", onReconnect);
       [...peers.keys()].forEach((id) => removePeer(id));
       // Socket.IO delivers in order, so this lands after our join even if its ack hasn't arrived.
+      // The server also releases our screen-share slot and lowers our hand.
       if (joinRequested && socket.connected) socket.emit("leave-room");
       joinedRef.current = false;
     };
@@ -277,17 +323,18 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     return dispose;
   }, [roomId]);
 
-  // Swap tracks on every connection when the device changes or the camera turns on/off.
+  // Swap tracks on every connection when a device changes, the camera turns on/off, or sharing starts/stops.
   useEffect(() => {
+    const tracks: Record<TrackRole, MediaStreamTrack | null> = { audio: audioTrack, camera: videoTrack, screen: screenTrack };
     for (const peer of peersRef.current.values()) {
       for (const transceiver of peer.pc.getTransceivers()) {
-        if (transceiver.currentDirection === "stopped") continue;
-        const track = transceiver.receiver.track.kind === "audio" ? audioTrack : videoTrack;
-        if (transceiver.sender.track === track) continue;
-        transceiver.sender.replaceTrack(track).catch((err) => console.error("[webrtc] replaceTrack failed", err));
+        const role = roleOf(peer.pc, transceiver);
+        if (!role || transceiver.currentDirection === "stopped") continue;
+        if (transceiver.sender.track === tracks[role]) continue;
+        transceiver.sender.replaceTrack(tracks[role]).catch((err) => console.error("[webrtc] replaceTrack failed", err));
       }
     }
-  }, [audioTrack, videoTrack]);
+  }, [audioTrack, videoTrack, screenTrack]);
 
   // Keep the others' name and mic/camera indicators current.
   const { name, audioEnabled, videoEnabled } = options;
@@ -295,11 +342,45 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     if (joinedRef.current) socket.emit("update-state", { name, audioEnabled, videoEnabled });
   }, [name, audioEnabled, videoEnabled]);
 
+  const requestShare = useCallback(
+    () =>
+      new Promise<ShareResult>((resolve) => {
+        if (!joinedRef.current) {
+          resolve({ ok: false, sharerId: "", sharerName: "" });
+          return;
+        }
+        socket.emit("start-share", resolve);
+      }),
+    [],
+  );
+
+  const releaseShare = useCallback(() => {
+    if (joinedRef.current) socket.emit("stop-share");
+  }, []);
+
+  const setHandRaised = useCallback((raised: boolean) => {
+    if (!joinedRef.current) return;
+    setHandRaisedAt(raised ? Date.now() : null); // optimistic; the server's time replaces it
+    socket.emit("set-hand", { raised }, (at) => setHandRaisedAt(at));
+  }, []);
+
   const leave = useCallback(() => {
     disposeRef.current();
     setParticipants({});
+    setSharerId(null);
+    setHandRaisedAt(null);
     setStatus("left");
   }, []);
 
-  return { status, participants: Object.values(participants), leave };
+  return {
+    status,
+    selfId,
+    participants: Object.values(participants),
+    sharerId,
+    handRaisedAt,
+    requestShare,
+    releaseShare,
+    setHandRaised,
+    leave,
+  };
 }

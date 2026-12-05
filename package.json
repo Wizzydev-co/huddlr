@@ -19,5 +19,10 @@
   },
   "overrides": {
     "ws": "^8.23.1"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true,
+    "prisma@7.10.1": true,
+    "@prisma/engines@7.10.1": true
   }
 }

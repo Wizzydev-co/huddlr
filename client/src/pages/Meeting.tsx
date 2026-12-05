@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import ChatPanel from "../components/ChatPanel";
-import { ChatIcon, CloseIcon, HandIcon, PeopleIcon, ScreenShareIcon, SettingsIcon } from "../components/Icons";
+import HostControls from "../components/HostControls";
+import { ChatIcon, CloseIcon, CrownIcon, HandIcon, LockIcon, PeopleIcon, ScreenShareIcon, SettingsIcon } from "../components/Icons";
 import MediaErrors from "../components/MediaErrors";
 import Notice from "../components/Notice";
 import ParticipantsPanel, { type ParticipantRow } from "../components/ParticipantsPanel";
@@ -13,7 +14,8 @@ import { useActiveSpeaker, type AudioSource } from "../hooks/useActiveSpeaker";
 import { useChat } from "../hooks/useChat";
 import type { LocalMedia } from "../hooks/useLocalMedia";
 import { canShareScreen, useScreenShare } from "../hooks/useScreenShare";
-import { useWebRTC } from "../hooks/useWebRTC";
+import { useWebRTC, type CallStatus } from "../hooks/useWebRTC";
+import { useAuth } from "../lib/auth";
 
 type Panel = "chat" | "people" | null;
 
@@ -22,6 +24,9 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [panel, setPanel] = useState<Panel>(null);
   const [screenTrack, setScreenTrack] = useState<MediaStreamTrack | null>(null);
+  /** A short message at the top of the meeting (muted by the host, became host). */
+  const [banner, setBanner] = useState<string | null>(null);
+  const { user } = useAuth();
 
   const micOn = media.audioEnabled && !!media.audioTrack;
   const camOn = media.videoEnabled && !!media.videoTrack;
@@ -34,8 +39,22 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
     screenTrack,
     audioEnabled: micOn,
     videoEnabled: camOn,
+    onMutedByHost: () => {
+      media.muteAudio();
+      setBanner("The host muted you. You can unmute yourself when you're ready.");
+    },
   });
-  const { status, selfId, participants, sharerId, handRaisedAt } = rtc;
+  const { status, selfId, participants, sharerId, handRaisedAt, hostId } = rtc;
+  const isHost = !!selfId && hostId === selfId;
+
+  // Tell someone when the host role passes to them.
+  const previousHost = useRef<string | null>(null);
+  const endedByMe = useRef(false);
+  useEffect(() => {
+    if (isHost && previousHost.current && previousHost.current !== selfId) setBanner("The host left, so you're the host now.");
+    previousHost.current = hostId;
+    if (isHost) endedByMe.current = false;
+  }, [hostId, isHost, selfId]);
 
   const screen = useScreenShare({
     track: screenTrack,
@@ -59,11 +78,16 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
   );
   const speakerId = useActiveSpeaker(audioSources);
 
-  // Turned away: release the camera and mic straight away.
+  // Turned away or the meeting is over: release the camera and mic straight away.
   const { stopAll } = media;
+  const { stop: stopScreen } = screen;
+  const finished = !!NOTICES[status];
   useEffect(() => {
-    if (status === "room-full" || status === "invalid-room") stopAll();
-  }, [status, stopAll]);
+    if (finished) {
+      stopScreen();
+      stopAll();
+    }
+  }, [finished, stopAll, stopScreen]);
 
   const ownScreenStream = useMemo(() => (screenTrack ? new MediaStream([screenTrack]) : null), [screenTrack]);
 
@@ -74,11 +98,26 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
     navigate("/");
   };
 
-  if (status === "room-full") {
-    return <Notice title="This meeting is full">Only two people can be in a meeting right now.</Notice>;
+  const notice = NOTICES[status];
+  if (notice) {
+    if (status === "ended" && endedByMe.current) {
+      return <Notice title="Meeting ended">You ended the meeting for everyone.</Notice>;
+    }
+    return <Notice title={notice.title}>{notice.body}</Notice>;
   }
-  if (status === "invalid-room") {
-    return <Notice title="That meeting code doesn't look right">Check the code and try again.</Notice>;
+  if (status === "waiting") {
+    return (
+      <section className="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-4 px-6 text-center" aria-live="polite">
+        <span className="h-3 w-3 animate-pulse rounded-full bg-accent" aria-hidden />
+        <h1 className="text-xl font-semibold">Waiting for the host to let you in</h1>
+        <p className="text-text-muted">
+          You'll join <span className="font-mono text-text">{roomId}</span> as soon as the host admits you.
+        </p>
+        <button onClick={handleLeave} className="rounded-lg border border-border px-4 py-2 hover:bg-surface-overlay">
+          Leave
+        </button>
+      </section>
+    );
   }
 
   const selfPresenting = !!sharerId && sharerId === selfId;
@@ -92,6 +131,8 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
       id: selfKey,
       name,
       isSelf: true,
+      isHost,
+      signedIn: !!user,
       audioEnabled: micOn,
       videoEnabled: camOn,
       handRaisedAt,
@@ -102,6 +143,8 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
       id: p.id,
       name: p.name,
       isSelf: false,
+      isHost: p.id === hostId,
+      signedIn: p.signedIn,
       audioEnabled: p.audioEnabled,
       videoEnabled: p.videoEnabled,
       handRaisedAt: p.handRaisedAt,
@@ -152,9 +195,23 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
             <p className="text-xs uppercase tracking-widest text-text-muted">Meeting</p>
             <h1 className="truncate font-mono text-lg font-semibold">{roomId}</h1>
           </div>
-          <p className="text-sm text-text-muted" role="status">
-            {status === "joining" ? "Joining…" : participants.length ? "Connected" : "You're the only one here"}
-          </p>
+          <div className="flex flex-wrap items-center gap-2 text-sm text-text-muted">
+            {isHost && (
+              <span className="flex items-center gap-1 rounded-full bg-accent/15 px-2 py-0.5 text-xs font-medium text-accent">
+                <CrownIcon width={12} height={12} />
+                You're the host
+              </span>
+            )}
+            {rtc.settings.locked && (
+              <span className="flex items-center gap-1 rounded-full bg-surface-overlay px-2 py-0.5 text-xs" data-testid="locked-badge">
+                <LockIcon width={12} height={12} />
+                Locked
+              </span>
+            )}
+            <p role="status">
+              {status === "joining" ? "Joining…" : participants.length ? "Connected" : "You're the only one here"}
+            </p>
+          </div>
         </div>
 
         {presenting && (
@@ -174,6 +231,15 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
                 Stop presenting
               </button>
             )}
+          </div>
+        )}
+
+        {banner && (
+          <div role="status" className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-overlay px-3 py-2 text-sm">
+            {banner}
+            <button onClick={() => setBanner(null)} aria-label="Dismiss" className="text-text-muted hover:text-text">
+              <CloseIcon width={16} height={16} />
+            </button>
           </div>
         )}
 
@@ -247,6 +313,8 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
             icon={<PeopleIcon />}
             label="People"
             count={participants.length + 1}
+            badge={isHost ? rtc.waiting.length : 0}
+            badgeLabel="waiting"
           />
           <ControlButton onClick={() => setSettingsOpen(true)} icon={<SettingsIcon />} label="Settings" />
           <button
@@ -262,7 +330,25 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
         <ChatPanel chat={chat} selfId={selfId} active={panel === "chat"} />
       </SidePanel>
       <SidePanel open={panel === "people"} title={`People (${rows.length})`} onClose={() => setPanel(null)}>
-        <ParticipantsPanel rows={rows} />
+        <ParticipantsPanel
+          rows={rows}
+          onMute={isHost ? (id) => void rtc.host.mute(id) : undefined}
+          onRemove={isHost ? (id) => void rtc.host.remove(id) : undefined}
+        >
+          {isHost && (
+            <HostControls
+              host={{
+                ...rtc.host,
+                endMeeting: () => {
+                  endedByMe.current = true;
+                  return rtc.host.endMeeting();
+                },
+              }}
+              settings={rtc.settings}
+              waiting={rtc.waiting}
+            />
+          )}
+        </ParticipantsPanel>
       </SidePanel>
 
       <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} media={media} />
@@ -275,14 +361,16 @@ function ControlButton({
   label,
   pressed,
   badge = 0,
+  badgeLabel = "unread",
   count,
   ...props
 }: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "children"> & {
   icon: React.ReactNode;
   label: string;
   pressed?: boolean;
-  /** Red unread badge. */
+  /** Red badge (unread messages, people waiting). */
   badge?: number;
+  badgeLabel?: string;
   /** Neutral count next to the label. */
   count?: number;
 }) {
@@ -291,7 +379,7 @@ function ControlButton({
       {...props}
       aria-pressed={pressed}
       // The visible label is hidden on narrow screens, so always name the button.
-      aria-label={badge ? `${label} (${badge} unread)` : label}
+      aria-label={badge ? `${label} (${badge} ${badgeLabel})` : label}
       title={props.title ?? label}
       className={`relative flex items-center gap-2 rounded-full border px-4 py-2.5 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
         pressed ? "border-accent bg-accent/15 text-accent" : "border-border bg-surface-overlay hover:bg-surface-raised"
@@ -302,7 +390,7 @@ function ControlButton({
       {count !== undefined && <span className="text-xs text-text-muted">{count}</span>}
       {badge > 0 && (
         <span
-          data-testid={`${label.toLowerCase()}-unread`}
+          data-testid={`${label.toLowerCase()}-${badgeLabel}`}
           className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-danger px-1 text-xs font-semibold text-white"
         >
           {badge > 99 ? "99+" : badge}
@@ -311,3 +399,14 @@ function ControlButton({
     </button>
   );
 }
+
+/** Full-page messages for when we can't be (or are no longer) in the meeting. */
+const NOTICES: Partial<Record<CallStatus, { title: string; body: string }>> = {
+  "room-full": { title: "This meeting is full", body: "Only two people can be in a meeting right now." },
+  "invalid-room": { title: "That meeting code doesn't look right", body: "Check the code and try again." },
+  "not-found": { title: "Meeting not found", body: "Check the code or ask the host for a new link." },
+  locked: { title: "This meeting is locked", body: "The host has locked the meeting, so no one new can join." },
+  removed: { title: "You were removed from the meeting", body: "The host removed you from this meeting." },
+  denied: { title: "You weren't let in", body: "The host didn't admit you to this meeting." },
+  ended: { title: "This meeting has ended", body: "The host ended the meeting for everyone." },
+};

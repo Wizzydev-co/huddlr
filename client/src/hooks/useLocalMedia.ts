@@ -31,6 +31,8 @@ export interface LocalMedia {
   selected: DevicePrefs;
   selectDevice: (kind: DeviceKind, deviceId: string) => void;
   toggleAudio: () => void;
+  /** Turn the mic off (e.g. the host muted us). You can unmute with toggleAudio. */
+  muteAudio: () => void;
   toggleVideo: () => void;
   /** Retry the given kind, or every kind that currently has an error. */
   retry: (kind?: MediaKind) => void;
@@ -212,6 +214,12 @@ export function useLocalMedia(): LocalMedia {
     setAudioEnabled(enabled);
   }, []);
 
+  const muteAudio = useCallback(() => {
+    enabledRef.current.audio = false;
+    if (tracksRef.current.audio) tracksRef.current.audio.enabled = false;
+    setAudioEnabled(false);
+  }, []);
+
   const toggleVideo = useCallback(() => {
     const enabled = !enabledRef.current.video;
     enabledRef.current.video = enabled;
@@ -266,6 +274,7 @@ export function useLocalMedia(): LocalMedia {
     selected,
     selectDevice,
     toggleAudio,
+    muteAudio,
     toggleVideo,
     retry,
     stopAll,

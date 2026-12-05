@@ -9,6 +9,7 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute:
 const ERRORS = {
   "rate-limited": "You're sending messages too quickly. Wait a moment.",
   "too-long": `Messages can be up to ${MAX_LENGTH} characters.`,
+  failed: "Couldn't send. Try again.",
   empty: "Couldn't send. Check your connection.",
 } as const;
 

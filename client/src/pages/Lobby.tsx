@@ -8,6 +8,9 @@ import { MAX_NAME_LENGTH } from "../lib/media";
 
 interface LobbyProps {
   roomId: string;
+  hostName: string;
+  /** You created this meeting, so you'll be its host. */
+  isHost: boolean;
   media: LocalMedia;
   name: string;
   onNameChange: (name: string) => void;
@@ -15,7 +18,7 @@ interface LobbyProps {
 }
 
 /** Pre-join screen: check yourself on camera, pick devices and a name, then join. */
-export default function Lobby({ roomId, media, name, onNameChange, onJoin }: LobbyProps) {
+export default function Lobby({ roomId, hostName, isHost, media, name, onNameChange, onJoin }: LobbyProps) {
   const nameId = useId();
   const starting = media.pending.audio || media.pending.video;
   const trimmed = name.trim();
@@ -64,6 +67,7 @@ export default function Lobby({ roomId, media, name, onNameChange, onJoin }: Lob
           <p className="mt-1 text-sm text-text-muted">
             Meeting <span className="font-mono text-text">{roomId}</span>
           </p>
+          <p className="mt-1 text-sm text-text-muted">{isHost ? "You're the host of this meeting." : `Hosted by ${hostName}`}</p>
         </div>
 
         <div className="flex flex-col gap-1.5">

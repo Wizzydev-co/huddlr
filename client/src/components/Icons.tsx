@@ -93,3 +93,16 @@ export const SendIcon = (p: SVGProps<SVGSVGElement>) => (
     <path d="m22 2-7 20-4-9-9-4ZM22 2 11 13" />
   </svg>
 );
+
+export const LockIcon = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <rect x="4" y="11" width="16" height="10" rx="2" />
+    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+  </svg>
+);
+
+export const CrownIcon = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="m3 7 4.5 4L12 4l4.5 7L21 7l-2 12H5Z" />
+  </svg>
+);

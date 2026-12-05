@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { PeerInfo, PeerState, ServerToClientEvents, ShareResult } from "../lib/signaling";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type {
+  ClientToServerEvents,
+  HostResult,
+  JoinError,
+  PeerInfo,
+  PeerState,
+  RoomSettings,
+  ServerToClientEvents,
+  ShareResult,
+  WaitingPerson,
+} from "../lib/signaling";
 import { socket } from "../lib/socket";
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -15,11 +25,26 @@ type TrackRole = (typeof ROLES)[number];
 const kindOf = (role: TrackRole) => (role === "audio" ? "audio" : "video");
 
 export type CallStatus =
-  | "joining" // waiting for the server to admit us
+  | "joining" // asked the server to join
+  | "waiting" // in the waiting room until the host lets us in
   | "in-room" // joined; peers may or may not be present
-  | "room-full"
-  | "invalid-room"
+  | JoinError // turned away (full, locked, removed, ended, …)
+  | "denied" // the host didn't let us in
   | "left";
+
+/** Statuses after which we stay out, even if the socket reconnects. */
+const FINAL: CallStatus[] = ["removed", "ended", "denied", "left", "not-found", "invalid-room"];
+
+/** What the host can do. The server checks we're the host and refuses otherwise. */
+export interface HostActions {
+  mute: (peerId: string) => Promise<HostResult>;
+  remove: (peerId: string) => Promise<HostResult>;
+  admit: (peerId: string) => Promise<HostResult>;
+  deny: (peerId: string) => Promise<HostResult>;
+  setLocked: (locked: boolean) => Promise<HostResult>;
+  setWaitingRoom: (enabled: boolean) => Promise<HostResult>;
+  endMeeting: () => Promise<HostResult>;
+}
 
 export interface RemoteParticipant extends PeerInfo {
   /** Camera + mic. Null until their media arrives. */
@@ -38,12 +63,20 @@ export interface UseWebRTCOptions {
   /** What to tell the others (drives their mic/camera-off indicators). */
   audioEnabled: boolean;
   videoEnabled: boolean;
+  /** The host muted us. Turn the mic off; we can unmute ourselves later. */
+  onMutedByHost?: () => void;
 }
 
 export interface UseWebRTCResult {
   status: CallStatus;
-  /** Our socket id once joined (identifies us in share/hand state). */
+  /** Our socket id once joined (identifies us in share/hand/host state). */
   selfId: string | null;
+  /** Socket id of the current host, or null if nobody is hosting. */
+  hostId: string | null;
+  settings: RoomSettings;
+  /** People in the waiting room (only sent to the host). */
+  waiting: WaitingPerson[];
+  host: HostActions;
   /** Everyone else in the room, in join order. */
   participants: RemoteParticipant[];
   /** Who is sharing their screen right now, if anyone (may be us). */
@@ -84,6 +117,9 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
   const [participants, setParticipants] = useState<Record<string, RemoteParticipant>>({});
   const [sharerId, setSharerId] = useState<string | null>(null);
   const [handRaisedAt, setHandRaisedAt] = useState<number | null>(null);
+  const [hostId, setHostId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<RoomSettings>({ locked: false, waitingRoomEnabled: false });
+  const [waiting, setWaiting] = useState<WaitingPerson[]>([]);
 
   // Latest options, readable from socket handlers without re-subscribing.
   const latest = useRef(options);
@@ -93,6 +129,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
 
   const peersRef = useRef(new Map<string, Peer>());
   const joinedRef = useRef(false);
+  const statusRef = useRef<CallStatus>("joining");
   const disposeRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -105,10 +142,16 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     const trackFor = (role: TrackRole) =>
       role === "audio" ? latest.current.audioTrack : role === "camera" ? latest.current.videoTrack : latest.current.screenTrack;
 
-    setStatus("joining");
+    const changeStatus = (next: CallStatus) => {
+      statusRef.current = next;
+      setStatus(next);
+    };
+    changeStatus("joining");
     setParticipants({});
     setSharerId(null);
     setHandRaisedAt(null);
+    setHostId(null);
+    setWaiting([]);
 
     const upsertParticipant = (id: string, patch: Partial<RemoteParticipant>) => {
       setParticipants((prev) => {
@@ -118,6 +161,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
           audioEnabled: true,
           videoEnabled: true,
           handRaisedAt: null,
+          signedIn: false,
           stream: null,
           screenStream: null,
         };
@@ -254,6 +298,38 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       if (joinedRef.current) setSharerId(sharerId);
     };
 
+    const onHostChanged: ServerToClientEvents["host-changed"] = ({ hostId }) => {
+      if (!joinedRef.current) return;
+      setHostId(hostId);
+      if (hostId !== socket.id) setWaiting([]);
+    };
+    const onSettingsChanged: ServerToClientEvents["settings-changed"] = (next) => {
+      if (joinedRef.current) setSettings(next);
+    };
+    const onWaitingList: ServerToClientEvents["waiting-list"] = ({ waiting }) => setWaiting(waiting);
+    const onAdmitted = () => {
+      if (statusRef.current === "waiting") join();
+    };
+    const onDenied = () => {
+      if (statusRef.current === "waiting") changeStatus("denied");
+    };
+    const onMutedByHost = () => {
+      if (joinedRef.current) latest.current.onMutedByHost?.();
+    };
+    /** Removed or the meeting ended: drop every connection and stay out. */
+    const kickedOut = (reason: "removed" | "ended") => {
+      joinedRef.current = false;
+      [...peers.keys()].forEach((id) => removePeer(id));
+      setParticipants({});
+      setSharerId(null);
+      setHandRaisedAt(null);
+      setHostId(null);
+      setWaiting([]);
+      changeStatus(reason);
+    };
+    const onRemoved = () => kickedOut("removed");
+    const onMeetingEnded = () => kickedOut("ended");
+
     const currentState = (): PeerState => ({
       name: latest.current.name,
       audioEnabled: latest.current.audioEnabled,
@@ -262,19 +338,25 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
 
     const join = () => {
       if (disposed) return;
-      setStatus("joining");
+      if (statusRef.current !== "waiting") changeStatus("joining");
       joinRequested = true;
       socket.emit("join-room", { roomId, ...currentState() }, (result) => {
-        if (disposed) return;
-        if (!result.ok) {
-          setStatus(result.error);
+        if (disposed || FINAL.includes(statusRef.current)) return;
+        if (result.status === "rejected") {
+          changeStatus(result.error);
+          return;
+        }
+        if (result.status === "waiting") {
+          changeStatus("waiting");
           return;
         }
         joinedRef.current = true;
         setSelfId(socket.id ?? null);
         setSharerId(result.sharerId);
+        setHostId(result.hostId);
+        setSettings(result.settings);
         setHandRaisedAt(null);
-        setStatus("in-room");
+        changeStatus("in-room");
         for (const info of result.peers) {
           upsertParticipant(info.id, info);
           callPeer(info.id).catch((err) => console.error("[webrtc] failed to call", info.id, err));
@@ -285,6 +367,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     // After a reconnect we have a new socket id and the others have dropped us,
     // so start over with fresh connections.
     const onReconnect = () => {
+      if (FINAL.includes(statusRef.current)) return;
       joinedRef.current = false;
       [...peers.keys()].forEach((id) => removePeer(id));
       join();
@@ -297,6 +380,14 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     socket.on("peer-updated", onPeerUpdated);
     socket.on("user-left", onUserLeft);
     socket.on("share-changed", onShareChanged);
+    socket.on("host-changed", onHostChanged);
+    socket.on("settings-changed", onSettingsChanged);
+    socket.on("waiting-list", onWaitingList);
+    socket.on("admitted", onAdmitted);
+    socket.on("denied", onDenied);
+    socket.on("muted-by-host", onMutedByHost);
+    socket.on("removed", onRemoved);
+    socket.on("meeting-ended", onMeetingEnded);
     socket.on("connect", onReconnect);
 
     // If the socket isn't connected yet, onReconnect joins once it is.
@@ -312,6 +403,14 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       socket.off("peer-updated", onPeerUpdated);
       socket.off("user-left", onUserLeft);
       socket.off("share-changed", onShareChanged);
+      socket.off("host-changed", onHostChanged);
+      socket.off("settings-changed", onSettingsChanged);
+      socket.off("waiting-list", onWaitingList);
+      socket.off("admitted", onAdmitted);
+      socket.off("denied", onDenied);
+      socket.off("muted-by-host", onMutedByHost);
+      socket.off("removed", onRemoved);
+      socket.off("meeting-ended", onMeetingEnded);
       socket.off("connect", onReconnect);
       [...peers.keys()].forEach((id) => removePeer(id));
       // Socket.IO delivers in order, so this lands after our join even if its ack hasn't arrived.
@@ -369,12 +468,40 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     setParticipants({});
     setSharerId(null);
     setHandRaisedAt(null);
+    setHostId(null);
+    setWaiting([]);
+    statusRef.current = "left";
     setStatus("left");
+  }, []);
+
+  const host = useMemo<HostActions>(() => {
+    type HostEvent = Extract<keyof ClientToServerEvents, `host:${string}`>;
+    const send = (event: HostEvent, payload: object) =>
+      new Promise<HostResult>((resolve) => {
+        if (!joinedRef.current) {
+          resolve({ ok: false, error: "not-in-room" });
+          return;
+        }
+        (socket.emit as (e: string, p: object, ack: (r: HostResult) => void) => void)(event, payload, resolve);
+      });
+    return {
+      mute: (peerId) => send("host:mute", { peerId }),
+      remove: (peerId) => send("host:remove", { peerId }),
+      admit: (peerId) => send("host:admit", { peerId }),
+      deny: (peerId) => send("host:deny", { peerId }),
+      setLocked: (locked) => send("host:set-locked", { locked }),
+      setWaitingRoom: (enabled) => send("host:set-waiting-room", { enabled }),
+      endMeeting: () => send("host:end-meeting", {}),
+    };
   }, []);
 
   return {
     status,
     selfId,
+    hostId,
+    settings,
+    waiting,
+    host,
     participants: Object.values(participants),
     sharerId,
     handRaisedAt,

@@ -1,5 +1,5 @@
 /**
- * End-to-end test for the lobby and 1-to-1 calls.
+ * End-to-end test: accounts, host controls, the lobby, 1-to-1 calls and collaboration.
  *
  * Drives a real Chrome with fake camera/mic devices against the running dev servers.
  * Run `npm run dev` first, then `npm run test:e2e`.
@@ -60,7 +60,7 @@ const check = (name, ok, detail = "") => {
   results.push(!!ok);
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
 };
-const room = `test-${Date.now().toString(36)}`;
+let room; // created by Alice in the browser
 
 // Instrumentation injected before the app loads: record peer connections, captured tracks,
 // renegotiation counters, and switches to simulate device failures.
@@ -100,6 +100,24 @@ async function newPage(browser, label) {
   return page;
 }
 const text = (page) => page.evaluate(() => document.body.innerText);
+const waitText = (page, value) => page.waitForFunction((v) => document.body.innerText.includes(v), POLL, value).then(() => true, () => false);
+/** Opens a side panel if it isn't open already. */
+async function openPanel(page, label) {
+  const button = await page.waitForSelector(`button[aria-label^=${label}]`, POLL);
+  if ((await button.evaluate((b) => b.getAttribute("aria-pressed"))) !== "true") {
+    await page.bringToFront();
+    await button.click();
+  }
+}
+/** Clicks the button with exactly this text inside `scope` (works when other text contains it too). */
+const clickButton = (page, scope, label) =>
+  page.evaluate((scope, label) => {
+    const button = [...document.querySelector(scope).querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+    if (!button) throw new Error(`no button "${label}" in ${scope}`);
+    button.click();
+  }, scope, label);
+const allMediaStopped = (page) =>
+  page.waitForFunction(() => window.__tracks.every((t) => t.readyState === "ended"), POLL).then(() => true, () => false);
 const selectByLabel = (page, kind, label) =>
   page.evaluate((kind, label) => {
     const sel = document.querySelector(`dialog[open] select[data-device-kind=${kind}]`) ?? document.querySelector(`select[data-device-kind=${kind}]`);
@@ -131,60 +149,285 @@ console.log(`Testing ${BASE} with ${CHROME}
 `);
 
 
-// ---------- Server rules, checked over raw Socket.IO ----------
-async function serverChecks() {
-  const open = () =>
-    new Promise((resolve, reject) => {
-      const s = connectSocket(SERVER, { transports: ["websocket"], forceNew: true });
-      s.once("connect", () => resolve(s));
-      s.once("connect_error", reject);
-    });
-  const ask = (s, event, ...args) => new Promise((resolve) => s.emit(event, ...args, resolve));
-  const roomId = `${room}-proto`;
-  const [x, y, z] = await Promise.all([open(), open(), open()]);
-  try {
-    await ask(x, "join-room", { roomId, name: "Xavier", audioEnabled: true, videoEnabled: true });
-    const firstShare = await ask(x, "start-share");
-    const yJoin = await ask(y, "join-room", { roomId, name: "Yolanda", audioEnabled: true, videoEnabled: true });
-    check("Server: a late joiner learns who is presenting", yJoin.ok && yJoin.sharerId === x.id);
-    const secondShare = await ask(y, "start-share");
-    check("Server: only one person can share at a time", firstShare.ok && !secondShare.ok && secondShare.sharerName === "Xavier", JSON.stringify(secondShare));
+// ---------- HTTP and socket helpers ----------
+const stamp = Date.now().toString(36);
+const emailFor = (who) => `${who}-${stamp}@e2e.test`;
+const PASSWORD = "correct horse battery";
 
-    const tooLong = await ask(x, "chat-send", { text: "x".repeat(1001) });
-    const empty = await ask(x, "chat-send", { text: "   " });
+async function http(path, { method = "GET", body, cookie } = {}) {
+  const res = await fetch(`${SERVER}${path}`, {
+    method,
+    headers: { ...(body ? { "content-type": "application/json" } : {}), ...(cookie ? { cookie } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const setCookie = res.headers.getSetCookie?.() ?? [];
+  const data = res.status === 204 ? null : await res.json().catch(() => null);
+  return { status: res.status, data, setCookie, cookie: setCookie[0]?.split(";")[0] ?? null };
+}
+const registerUser = async (who, name) => {
+  const res = await http("/api/auth/register", { method: "POST", body: { name, email: emailFor(who), password: PASSWORD } });
+  if (res.status !== 201) throw new Error(`register ${who} failed: ${res.status} ${JSON.stringify(res.data)}`);
+  return { ...res.data.user, cookie: res.cookie };
+};
+const createMeeting = async (cookie, body = {}) => (await http("/api/meetings", { method: "POST", body, cookie })).data.code;
+
+/** A raw Socket.IO client (signed in when given a cookie) that records every event it receives. */
+function openSocket(cookie) {
+  return new Promise((resolve, reject) => {
+    const s = connectSocket(SERVER, { transports: ["websocket"], forceNew: true, extraHeaders: cookie ? { cookie } : {} });
+    s.log = [];
+    s.onAny((event, ...args) => s.log.push({ event, args }));
+    s.once("connect", () => resolve(s));
+    s.once("connect_error", reject);
+  });
+}
+const ask = (s, event, ...args) => new Promise((resolve) => s.emit(event, ...args, resolve));
+/** Resolves with the event's first argument (or true), or null after a timeout. */
+const nextEvent = (s, event, ms = 3000) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => { s.off(event, handler); resolve(null); }, ms);
+    const handler = (arg) => { clearTimeout(timer); resolve(arg ?? true); };
+    s.once(event, handler);
+  });
+const got = (s, event) => s.log.some((e) => e.event === event);
+const joinAs = (s, roomId, name) => ask(s, "join-room", { roomId, name, audioEnabled: true, videoEnabled: true });
+
+// ---------- Accounts, meetings and host rules, checked over HTTP and raw Socket.IO ----------
+async function serverChecks() {
+  // --- Auth ---
+  const reg = await http("/api/auth/register", { method: "POST", body: { name: "Hana Host", email: emailFor("hana"), password: PASSWORD } });
+  const sessionCookie = reg.setCookie[0] ?? "";
+  check("Auth: register creates the account and sets a session cookie", reg.status === 201 && reg.data.user.name === "Hana Host" && !!reg.cookie);
+  check("Auth: the session cookie is httpOnly and SameSite=Lax", /HttpOnly/i.test(sessionCookie) && /SameSite=Lax/i.test(sessionCookie), sessionCookie.replace(/=[^;]+/, "=…"));
+  check("Auth: the password hash is never sent", !JSON.stringify(reg.data).includes("passwordHash"));
+  const hana = { ...reg.data.user, cookie: reg.cookie };
+
+  const me = await http("/api/auth/me", { cookie: hana.cookie });
+  const meGuest = await http("/api/auth/me");
+  const tampered = await http("/api/auth/me", { cookie: hana.cookie.slice(0, -4) + "AAAA" });
+  check("Auth: /me returns the user with a session, and no user without or with a forged one",
+    me.status === 200 && me.data.user.id === hana.id && meGuest.data.user === null && tampered.data.user === null);
+
+  const dup = await http("/api/auth/register", { method: "POST", body: { name: "Copy", email: emailFor("hana").toUpperCase(), password: PASSWORD } });
+  const weak = await http("/api/auth/register", { method: "POST", body: { name: "Weak", email: emailFor("weak"), password: "short" } });
+  check("Auth: duplicate email (any case) and short passwords are refused", dup.status === 409 && weak.status === 400 && !!weak.data.fieldErrors.password);
+
+  const wrong = await http("/api/auth/login", { method: "POST", body: { email: emailFor("hana"), password: "wrong password" } });
+  const unknown = await http("/api/auth/login", { method: "POST", body: { email: emailFor("nobody"), password: PASSWORD } });
+  const login = await http("/api/auth/login", { method: "POST", body: { email: emailFor("hana"), password: PASSWORD } });
+  check("Auth: login checks the password and gives the same error for unknown emails",
+    wrong.status === 401 && unknown.status === 401 && wrong.data.error === unknown.data.error && login.status === 200 && !!login.cookie);
+  const logout = await http("/api/auth/logout", { method: "POST", cookie: login.cookie });
+  check("Auth: logout clears the cookie", logout.status === 204 && /huddlr_session=;/.test(logout.setCookie[0] ?? ""));
+
+  // --- Meetings ---
+  const guestCreate = await http("/api/meetings", { method: "POST", body: {} });
+  const code = await createMeeting(hana.cookie);
+  const details = await http(`/api/meetings/${code}`, { cookie: hana.cookie });
+  const missing = await http("/api/meetings/no-such-meeting");
+  check("Meetings: guests can't create meetings; signed-in users can", guestCreate.status === 401 && /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(code ?? ""), code);
+  check("Meetings: lookup shows the host, and 404 for unknown codes", details.data?.hostName === "Hana Host" && details.data.isHost && !details.data.ended && missing.status === 404);
+
+  const ursula = await registerUser("ursula", "Ursula User"); // signed in, but not this meeting's host
+  const sockets = [];
+  const open = async (cookie) => { const s = await openSocket(cookie); sockets.push(s); return s; };
+  try {
+    const unknownJoin = await joinAs(await open(), "no-such-meeting", "Ghost");
+    check("Socket: joining a meeting that doesn't exist is refused", unknownJoin.status === "rejected" && unknownJoin.error === "not-found");
+
+    // --- Host + guest ---
+    const h = await open(hana.cookie);
+    const g1 = await open();
+    const hJoin = await joinAs(h, code, "Hana");
+    const g1Join = await joinAs(g1, code, "Gus");
+    check("Socket: the meeting's creator is the host", hJoin.status === "joined" && hJoin.hostId === h.id);
+    check("Socket: guests can join with just a name and see who hosts", g1Join.status === "joined" && g1Join.hostId === h.id && g1Join.peers[0]?.signedIn === true);
+    // A forged cookie doesn't stop you connecting; you're simply a guest.
+    const side = await createMeeting(hana.cookie);
+    const hSide = await open(hana.cookie);
+    await joinAs(hSide, side, "Hana");
+    const forged = await open("huddlr_session=not.a.jwt");
+    const seenAs = nextEvent(hSide, "user-joined");
+    const forgedJoin = await joinAs(forged, side, "Forger");
+    check("Socket: a forged session cookie just means guest", forgedJoin.status === "joined" && (await seenAs)?.signedIn === false);
+    hSide.disconnect();
+    forged.disconnect();
+
+    // Screen share lock, chat rules and hands (as before, now in a real meeting).
+    const firstShare = await ask(h, "start-share");
+    const secondShare = await ask(g1, "start-share");
+    check("Server: only one person can share at a time", firstShare.ok && !secondShare.ok && secondShare.sharerName === "Hana", JSON.stringify(secondShare));
+    const tooLong = await ask(h, "chat-send", { text: "x".repeat(1001) });
+    const empty = await ask(h, "chat-send", { text: "   " });
     check("Server: rejects empty and over-long chat messages", tooLong.error === "too-long" && empty.error === "empty");
     let limited = null;
-    for (let i = 0; i < 11; i++) limited = await ask(x, "chat-send", { text: `burst ${i}` });
+    for (let i = 0; i < 11; i++) limited = await ask(h, "chat-send", { text: `burst ${i}` });
     check("Server: rate-limits chat floods", limited.error === "rate-limited");
+    const hand = await ask(g1, "set-hand", { raised: true });
+    const handAgain = await ask(g1, "set-hand", { raised: true });
+    check("Server: raising an already-raised hand keeps its place in line", typeof hand === "number" && hand === handAgain);
 
-    const yHand = await ask(y, "set-hand", { raised: true });
-    const yHandAgain = await ask(y, "set-hand", { raised: true });
-    check("Server: raising an already-raised hand keeps its place in line", typeof yHand === "number" && yHand === yHandAgain);
+    // --- Guests can't do host things ---
+    h.log.length = 0;
+    const attempts = {
+      mute: await ask(g1, "host:mute", { peerId: h.id }),
+      remove: await ask(g1, "host:remove", { peerId: h.id }),
+      lock: await ask(g1, "host:set-locked", { locked: true }),
+      waitingRoom: await ask(g1, "host:set-waiting-room", { enabled: true }),
+      admit: await ask(g1, "host:admit", { peerId: h.id }),
+      deny: await ask(g1, "host:deny", { peerId: h.id }),
+      end: await ask(g1, "host:end-meeting", {}),
+    };
+    const refused = Object.values(attempts).every((r) => r.ok === false && r.error === "not-host");
+    check("Host rules: a guest's mute/remove/lock/waiting-room/admit/deny/end are all refused", refused, JSON.stringify(attempts));
+    await sleep(300);
+    const hState = await joinAs(h, code, "Hana"); // same room: just reports the current state
+    check("Host rules: ...and nothing happened (host not muted or removed, room unchanged)",
+      !got(h, "muted-by-host") && !got(h, "removed") && !got(h, "settings-changed") && !got(h, "meeting-ended") &&
+      hState.status === "joined" && !hState.settings.locked && !hState.settings.waitingRoomEnabled &&
+      (await http(`/api/meetings/${code}`)).data.ended === false);
+    const outsider = await open(ursula.cookie);
+    check("Host rules: someone outside the meeting can't act on it", (await ask(outsider, "host:end-meeting", {})).error === "not-in-room");
 
-    x.emit("leave-room");
-    await new Promise((r) => setTimeout(r, 200));
-    const zJoin = await ask(z, "join-room", { roomId, name: "Zed", audioEnabled: true, videoEnabled: true });
-    check("Server: presenter leaving frees the share slot", zJoin.ok && zJoin.sharerId === null);
-    const history = await ask(z, "chat-history");
-    check("Server: late joiners get earlier chat messages", history.length === 10 && history[0].senderName === "Xavier", `${history.length} messages`);
+    // --- Mute ---
+    const selfMute = await ask(h, "host:mute", { peerId: h.id });
+    const mutedEvent = nextEvent(g1, "muted-by-host");
+    const mute = await ask(h, "host:mute", { peerId: g1.id });
+    check("Host: mute tells the participant to mute", mute.ok && !!(await mutedEvent) && selfMute.error === "invalid-target");
+    const unmuted = nextEvent(h, "peer-updated");
+    g1.emit("update-state", { audioEnabled: true });
+    check("Host: ...and they can unmute themselves", (await unmuted)?.audioEnabled === true);
+
+    // --- Host leaves: the role passes on, frees the share slot, and comes back to the owner ---
+    const hostToGus = nextEvent(g1, "host-changed");
+    const shareFreed = nextEvent(g1, "share-changed");
+    h.emit("leave-room");
+    check("Host transfer: when the host leaves, the next participant becomes host", (await hostToGus)?.hostId === g1.id);
+    check("Server: presenter leaving frees the share slot", (await shareFreed)?.sharerId === null);
+    check("Host transfer: the new host can use host controls", (await ask(g1, "host:set-locked", { locked: false })).ok === true);
+    const hostBack = nextEvent(g1, "host-changed");
+    const back = await joinAs(h, code, "Hana");
+    check("Host transfer: the creator takes the host role back on rejoining", back.status === "joined" && back.hostId === h.id && (await hostBack)?.hostId === h.id);
+    check("Host transfer: ...and the guest can't use host controls any more", (await ask(g1, "host:set-locked", { locked: true })).error === "not-host");
+
+    // --- Lock ---
+    const lockedEvent = nextEvent(g1, "settings-changed");
+    await ask(h, "host:set-locked", { locked: true });
+    check("Lock: everyone sees the meeting is locked", (await lockedEvent)?.locked === true);
+    g1.emit("leave-room");
+    await sleep(200);
+    const g2 = await open();
+    const lockedGuest = await joinAs(g2, code, "Greta");
+    const lockedUser = await joinAs(outsider, code, "Ursula");
+    check("Lock: new guests and signed-in users are kept out", lockedGuest.error === "locked" && lockedUser.error === "locked");
+    await ask(h, "host:set-locked", { locked: false });
+
+    // --- Waiting room ---
+    await ask(h, "host:set-waiting-room", { enabled: true });
+    const listForHost = nextEvent(h, "waiting-list");
+    const g2Wait = await joinAs(g2, code, "Greta");
+    const list = await listForHost;
+    check("Waiting room: newcomers wait and the host sees them", g2Wait.status === "waiting" && list?.waiting.some((w) => w.id === g2.id && w.name === "Greta" && !w.signedIn));
+    const waitingHistory = await ask(g2, "chat-history");
+    const selfAdmit = await ask(g2, "host:admit", { peerId: g2.id });
+    check("Waiting room: someone waiting can't read the chat or let themselves in", waitingHistory.length === 0 && selfAdmit.error === "not-in-room");
+    const denied = nextEvent(g2, "denied");
+    await ask(h, "host:deny", { peerId: g2.id });
+    check("Waiting room: deny turns them away", !!(await denied));
+    const g3 = await open();
+    await joinAs(g3, code, "Gil");
+    const admitted = nextEvent(g3, "admitted");
+    const admit = await ask(h, "host:admit", { peerId: g3.id });
+    const g3Join = (await admitted) && (await joinAs(g3, code, "Gil"));
+    check("Waiting room: admit lets them in", admit.ok && g3Join?.status === "joined");
+    await ask(h, "host:set-waiting-room", { enabled: false });
+
+    // --- Remove ---
+    const removedEvent = nextEvent(g3, "removed");
+    const leftEvent = nextEvent(h, "user-left");
+    const remove = await ask(h, "host:remove", { peerId: g3.id });
+    check("Remove: the participant is told and dropped for everyone", remove.ok && !!(await removedEvent) && (await leftEvent)?.socketId === g3.id);
+    check("Remove: they can't rejoin on the same connection", (await joinAs(g3, code, "Gil")).error === "removed");
+    await joinAs(outsider, code, "Ursula");
+    await ask(h, "host:remove", { peerId: outsider.id });
+    const ursulaAgain = await open(ursula.cookie);
+    check("Remove: a removed account can't rejoin from a new connection", (await joinAs(ursulaAgain, code, "Ursula")).error === "removed");
+
+    // --- Chat is stored: empty the meeting, come back, history is still there ---
+    h.emit("leave-room");
+    await sleep(300);
+    const h2 = await open(hana.cookie);
+    await joinAs(h2, code, "Hana");
+    const history = await ask(h2, "chat-history");
+    check("Chat: messages are saved and come back after everyone has left", history.length === 10 && history[0].text === "burst 0" && history[0].senderName === "Hana", `${history.length} messages`);
+
+    // --- End meeting ---
+    const g5 = await open();
+    await joinAs(g5, code, "Gwen");
+    await ask(h2, "host:set-waiting-room", { enabled: true });
+    const g6 = await open();
+    const g6Wait = await joinAs(g6, code, "Gio");
+    const endedForGuest = nextEvent(g5, "meeting-ended");
+    const endedForWaiting = nextEvent(g6, "meeting-ended");
+    const end = await ask(h2, "host:end-meeting", {});
+    check("End: the host ends it for everyone, including the waiting room",
+      g6Wait.status === "waiting" && end.ok && !!(await endedForGuest) && !!(await endedForWaiting));
+    const afterEnd = await joinAs(g5, code, "Gwen");
+    const lookupAfter = await http(`/api/meetings/${code}`);
+    check("End: nobody can join an ended meeting", afterEnd.error === "ended" && lookupAfter.data.ended === true);
   } finally {
-    [x, y, z].forEach((s) => s.disconnect());
+    sockets.forEach((s) => s.disconnect());
   }
+  return hana;
 }
 
 let browser;
 try {
-  await serverChecks();
+  const hana = await serverChecks();
+  const errorRooms = {
+    denied: await createMeeting(hana.cookie),
+    inUse: await createMeeting(hana.cookie),
+    noCam: await createMeeting(hana.cookie),
+  };
 
   browser = await launch(["--use-fake-ui-for-media-stream"]);
+  // Alice signs in in the main profile; guests use a separate (incognito) profile with no session.
+  const guest = await browser.createBrowserContext();
   const a = await newPage(browser, "A");
 
+  // ---------- Sign up, then create a meeting ----------
+  await a.goto(`${BASE}/`);
+  const guestHome = await waitText(a, "to start a meeting");
+  check("Home asks guests to log in before starting a meeting", guestHome && !(await text(a)).includes("New meeting"));
+  await a.goto(`${BASE}/signup`);
+  await a.waitForSelector("input[name=email]");
+  await a.type("input[name=name]", "Alice");
+  await a.type("input[name=email]", emailFor("alice"));
+  await a.type("input[name=password]", "short");
+  await a.bringToFront(); await a.click("button[type=submit]");
+  check("Sign up: explains what's wrong with the form", await waitText(a, "Use at least 8 characters."));
+  await a.$eval("input[name=password]", (i) => { i.select(); });
+  await a.type("input[name=password]", PASSWORD);
+  await a.bringToFront(); await a.click("button[type=submit]");
+  const signedIn = await a.waitForFunction(() => location.pathname === "/" && document.querySelector("[data-testid=account]")?.innerText.includes("Alice"), POLL).then(() => true, () => false);
+  check("Sign up logs you in and the header shows your name", signedIn && (await waitText(a, "Log out")));
+  await a.reload();
+  check("The session survives a reload (httpOnly cookie)", await a.waitForSelector("[data-testid=account]", POLL).then(() => true, () => false));
+  await a.bringToFront(); await a.click("button ::-p-text(New meeting)");
+  await a.waitForFunction(() => location.pathname.startsWith("/room/"), POLL);
+  room = await a.evaluate(() => location.pathname.split("/")[2]);
+  check("New meeting creates a meeting on the server and opens it", /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(room), room);
+
   // ---------- Lobby ----------
-  await a.goto(`${BASE}/room/${room}`);
   await a.waitForSelector("::-p-text(Ready to join?)");
   const lobbyText = await text(a);
   check("Visiting /room/:id shows the lobby, not the meeting", !lobbyText.includes("Waiting for others") && lobbyText.includes("Join now"));
-  check("Join is disabled until a name is entered", await a.$eval("button[type=submit]", (b) => b.disabled));
+  check("The lobby tells the creator they're the host", lobbyText.includes("You're the host of this meeting."));
+  await a.waitForSelector("input[autocomplete=name]");
+  check("Your name starts as your account name", (await a.$eval("input[autocomplete=name]", (i) => i.value)) === "Alice");
+  await a.$eval("input[autocomplete=name]", (i) => i.select());
+  await a.keyboard.press("Backspace");
+  check("Join is disabled until a name is entered", await a.waitForFunction(() => document.querySelector("button[type=submit]").disabled, POLL).then(() => true, () => false));
 
   await a.waitForFunction(() => document.querySelector("video")?.videoWidth > 0, POLL);
   check("Live camera preview plays", true);
@@ -233,10 +476,11 @@ try {
   check("Joined with the camera chosen in the lobby", (await a.$eval("video", (v) => v.srcObject.getVideoTracks()[0]?.label)) === "fake_device_2");
 
   // ---------- Second participant ----------
-  const b = await newPage(browser, "B");
+  const b = await newPage(guest, "B");
   await b.goto(`${BASE}/room/${room}`);
   await b.waitForSelector("input[autocomplete=name]");
-  await b.evaluate(() => localStorage.setItem("huddlr:displayName", "Bob")); // same profile as A, so set B's own name
+  check("Guests can open the invite link and see who hosts", (await text(b)).includes("Hosted by Alice"));
+  await b.evaluate(() => localStorage.setItem("huddlr:displayName", "Bob"));
   await b.reload();
   await b.waitForFunction(() => document.querySelector("input[autocomplete=name]")?.value === "Bob" && document.querySelector("video")?.videoWidth > 0, POLL);
   await b.bringToFront(); await b.click("button[aria-label='Stop video']");
@@ -317,7 +561,7 @@ try {
   check("Unplugged camera: falls back to another device, call continues", recovered && (await a.evaluate(() => window.__pcMark.connectionState)) === "connected");
 
   // ---------- Room full ----------
-  const c = await newPage(browser, "C");
+  const c = await newPage(guest, "C");
   await c.goto(`${BASE}/room/${room}`);
   await c.waitForFunction(() => document.querySelector("video")?.videoWidth > 0, POLL);
   await c.bringToFront(); await c.click("button[type=submit]");
@@ -340,9 +584,6 @@ try {
 
   // ---------- Rejoin, then the other tab closes ----------
   await a.goto(`${BASE}/room/${room}`);
-  // Both tabs share one browser profile, so Bob's saved name replaced Alice's.
-  await a.evaluate(() => localStorage.setItem("huddlr:displayName", "Alice"));
-  await a.reload();
   await a.waitForFunction(() => document.querySelector("input[autocomplete=name]")?.value === "Alice", POLL);
   await a.waitForFunction(() => document.querySelector("video")?.videoWidth > 0, POLL);
   await a.bringToFront(); await a.click("button[type=submit]");
@@ -420,7 +661,7 @@ try {
   await b.waitForFunction(() => document.querySelector("[data-tile='Bob (You)']")?.innerText.includes("Hand raised"), POLL);
   await sleep(50);
   await a.bringToFront(); await a.click("button[aria-label='Raise hand']");
-  await a.click("button[aria-label=People]");
+  await a.click("button[aria-label^=People]");
   const order = await a.waitForFunction(() => {
     const rows = [...document.querySelectorAll("li[data-participant]")];
     const hands = rows.filter((r) => r.innerText.includes("Hand raised")).map((r) => r.dataset.participant);
@@ -481,6 +722,115 @@ try {
   await b.close();
   const aWaiting = await a.waitForSelector("::-p-text(Waiting for others...)", POLL).then(() => true, () => false);
   check("Closing Bob's tab removes him for Alice", aWaiting);
+
+  // ---------- Host controls in the browser ----------
+  const joinAsGuest = async (label, name, page) => {
+    const p = page ?? (await newPage(guest, label));
+    await p.goto(`${BASE}/room/${room}`);
+    await p.waitForSelector("input[autocomplete=name]", POLL);
+    await p.evaluate((n) => localStorage.setItem("huddlr:displayName", n), name);
+    await p.reload();
+    await p.waitForFunction((n) => document.querySelector("input[autocomplete=name]")?.value === n && document.querySelector("video")?.videoWidth > 0, POLL, name);
+    await p.bringToFront(); await p.click("button[type=submit]");
+    return p;
+  };
+  const toggleSwitch = async (page, label, want) => {
+    await page.bringToFront(); await page.click(`button[role=switch][aria-label='${label}']`);
+    return page.waitForFunction((l, w) => document.querySelector(`button[role=switch][aria-label='${l}']`)?.getAttribute("aria-checked") === String(w), POLL, label, want).then(() => true, () => false);
+  };
+
+  const bob = await joinAsGuest("B2", "Bob");
+  await a.waitForFunction(() => document.querySelectorAll("video").length === 2, POLL);
+  await openPanel(bob, "People");
+  const bobView = await bob.waitForFunction(() => {
+    const alice = document.querySelector("[data-participant=Alice]");
+    return alice?.querySelector("[data-testid=host-badge]") && document.querySelector("[data-participant=Bob]")?.innerText.includes("Guest") &&
+      !document.querySelector("[aria-label='Host controls']") && !document.querySelector("button[aria-label^='Remove '], button[aria-label^='Mute ']");
+  }, POLL).then(() => true, () => false);
+  check("Host UI: guests see who the host is but get no host controls", bobView);
+  await openPanel(a, "People");
+  check("Host UI: the host sees host controls", await a.waitForSelector("[aria-label='Host controls']", POLL).then(() => true, () => false));
+
+  await a.bringToFront(); await a.click("button[aria-label='Mute Bob']");
+  const bobMuted = await bob.waitForFunction(() =>
+    document.body.innerText.includes("The host muted you") &&
+    window.__tracks.filter((t) => t.kind === "audio" && t.readyState === "live").every((t) => !t.enabled), POLL).then(() => true, () => false);
+  const aliceSeesMuted = await a.waitForFunction(() => document.querySelector("[data-participant=Bob]")?.innerText.includes("Muted"), POLL).then(() => true, () => false);
+  check("Host UI: muting a guest turns their mic off and tells them", bobMuted && aliceSeesMuted);
+  await bob.bringToFront(); await bob.click("button[aria-label=Unmute]");
+  const bobBack = await a.waitForFunction(() => document.querySelector("[data-participant=Bob]")?.innerText.includes("Mic on"), POLL).then(() => true, () => false);
+  check("Host UI: ...and they can unmute themselves", bobBack);
+
+  await a.bringToFront(); await a.click("button[aria-label='Remove Bob']");
+  await clickButton(a, "li[data-participant=Bob]", "Remove");
+  const bobRemoved = await waitText(bob, "You were removed from the meeting");
+  check("Host UI: removing a guest sends them out", bobRemoved && (await waitText(a, "Waiting for others...")));
+  check("Host UI: ...and releases their camera and mic", await allMediaStopped(bob));
+  await bob.close();
+
+  check("Host UI: lock the meeting", (await toggleSwitch(a, "Lock meeting", true)) && (await a.$("[data-testid=locked-badge]")) !== null);
+  const carol = await joinAsGuest("C2", "Carol");
+  check("Host UI: a locked meeting turns newcomers away", await waitText(carol, "This meeting is locked"));
+  check("Host UI: unlock the meeting", await toggleSwitch(a, "Lock meeting", false));
+
+  check("Host UI: turn on the waiting room", await toggleSwitch(a, "Waiting room", true));
+  await joinAsGuest("C2", "Carol", carol);
+  const carolWaits = await waitText(carol, "Waiting for the host to let you in");
+  const hostSeesWaiting = await a.waitForFunction(() =>
+    document.querySelector("[data-testid=people-waiting]")?.innerText === "1" && document.querySelector("[data-waiting=Carol]"), POLL).then(() => true, () => false);
+  check("Waiting room UI: the guest waits; the host gets a badge and the list", carolWaits && hostSeesWaiting);
+  await a.bringToFront(); await a.click("button[aria-label='Deny Carol']");
+  check("Waiting room UI: deny", await waitText(carol, "You weren't let in"));
+  await joinAsGuest("C2", "Carol", carol);
+  await waitText(carol, "Waiting for the host to let you in");
+  await a.waitForSelector("button[aria-label='Admit Carol']", POLL);
+  await a.bringToFront(); await a.click("button[aria-label='Admit Carol']");
+  const carolIn = await Promise.all([
+    carol.waitForFunction(() => document.querySelectorAll("video").length === 2 && document.body.innerText.includes("Alice"), POLL).then(() => true, () => false),
+    a.waitForFunction(() => document.querySelectorAll("video").length === 2 && !document.querySelector("[data-testid=people-waiting]"), POLL).then(() => true, () => false),
+  ]);
+  check("Waiting room UI: admit lets them in", carolIn.every(Boolean));
+  await toggleSwitch(a, "Waiting room", false);
+
+  await a.bringToFront(); await a.click("button ::-p-text(Leave)");
+  await a.waitForFunction(() => location.pathname === "/", POLL);
+  const carolHosts = await carol.waitForFunction(() => document.body.innerText.includes("You're the host") && document.body.innerText.includes("you're the host now"), POLL).then(() => true, () => false);
+  check("Host UI: when the host leaves, the guest becomes host and is told", carolHosts);
+  await a.goto(`${BASE}/room/${room}`);
+  await a.waitForFunction(() => document.querySelector("video")?.videoWidth > 0 && !document.querySelector("button[type=submit]").disabled, POLL);
+  await a.bringToFront(); await a.click("button[type=submit]");
+  const hostBack = await Promise.all([
+    a.waitForFunction(() => document.body.innerText.includes("You're the host") && !document.body.innerText.includes("Ready to join?"), POLL).then(() => true, () => false),
+    carol.waitForFunction(() => !document.body.innerText.includes("You're the host"), POLL).then(() => true, () => false),
+  ]);
+  check("Host UI: the creator gets the host role back on rejoining", hostBack.every(Boolean));
+
+  await openPanel(a, "People");
+  await clickButton(a, "[aria-label='Host controls']", "End meeting for everyone");
+  await clickButton(a, "[aria-label='Host controls']", "End for everyone");
+  const ended = await Promise.all([waitText(carol, "This meeting has ended"), waitText(a, "You ended the meeting for everyone.")]);
+  check("Host UI: end the meeting for everyone", ended.every(Boolean));
+  check("Host UI: ...everyone's camera and mic are released", (await allMediaStopped(carol)) && (await allMediaStopped(a)));
+  await carol.reload();
+  check("An ended meeting's link says it has ended", await waitText(carol, "This meeting has ended"));
+
+  // ---------- Log out and back in ----------
+  await a.goto(`${BASE}/`);
+  await a.waitForSelector("[data-testid=account]", POLL);
+  await a.bringToFront(); await a.click("button ::-p-text(Log out)");
+  const loggedOut = await a.waitForFunction(() => !document.querySelector("[data-testid=account]") && document.body.innerText.includes("to start a meeting"), POLL).then(() => true, () => false);
+  check("Log out: back to a guest", loggedOut);
+  await a.goto(`${BASE}/login`);
+  await a.waitForSelector("input[name=email]");
+  await a.type("input[name=email]", emailFor("alice"));
+  await a.type("input[name=password]", "not my password");
+  await a.bringToFront(); await a.click("button[type=submit]");
+  check("Log in: a wrong password is refused", await waitText(a, "Incorrect email or password."));
+  await a.$eval("input[name=password]", (i) => i.select());
+  await a.type("input[name=password]", PASSWORD);
+  await a.bringToFront(); await a.click("button[type=submit]");
+  const loggedIn = await a.waitForFunction(() => location.pathname === "/" && document.querySelector("[data-testid=account]")?.innerText.includes("Alice"), POLL).then(() => true, () => false);
+  check("Log in: the right password signs you back in", loggedIn);
   await browser.close();
 
   // ---------- Error states ----------
@@ -491,7 +841,7 @@ try {
     cdp.send("Browser.setPermission", { origin: BASE, permission: { name }, setting })));
   await setPerm("denied");
   const d = await newPage(browser, "D");
-  await d.goto(`${BASE}/room/${room}-denied`);
+  await d.goto(`${BASE}/room/${errorRooms.denied}`);
   const deniedMsg = await d.waitForSelector("::-p-text(Camera and microphone access is blocked)", POLL).then(() => true, () => false);
   check("Permission denied: clear message", deniedMsg);
   await setPerm("granted");
@@ -504,7 +854,7 @@ try {
   // Camera in use by another app.
   const e = await newPage(browser, "E");
   await e.evaluateOnNewDocument(() => { window.__fail.video = "NotReadableError"; });
-  await e.goto(`${BASE}/room/${room}-inuse`);
+  await e.goto(`${BASE}/room/${errorRooms.inUse}`);
   const inUse = await e.waitForSelector("::-p-text(camera is being used by another app)", POLL).then(() => true, () => false);
   const micStillWorks = await e.evaluate(() => window.__tracks.some((t) => t.kind === "audio" && t.readyState === "live"));
   check("Camera in use: clear message, mic still works", inUse && micStillWorks);
@@ -516,7 +866,7 @@ try {
   // No camera at all, then one is plugged in (devicechange).
   const f = await newPage(browser, "F");
   await f.evaluateOnNewDocument(() => { window.__fail.video = "NotFoundError"; window.__hideCams = true; });
-  await f.goto(`${BASE}/room/${room}-nocam`);
+  await f.goto(`${BASE}/room/${errorRooms.noCam}`);
   const noCam = await f.waitForSelector("::-p-text(No camera found)", POLL).then(() => true, () => false);
   check("No camera: clear message", noCam);
   await sleep(1500);

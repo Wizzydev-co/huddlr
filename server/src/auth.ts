@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { IS_PRODUCTION, JWT_SECRET } from "./config.js";
 import { prisma } from "./db.js";
 import { rateLimit } from "./rateLimit.js";
+import { displayName, LoginBody, parseBody, RegisterBody } from "./validation.js";
 
 /** What the app knows about a signed-in user. Never includes the password hash. */
 export interface AuthUser {
@@ -15,19 +16,18 @@ export interface AuthUser {
 export const SESSION_COOKIE = "huddlr_session";
 const SESSION_DAYS = 7;
 const BCRYPT_ROUNDS = 12;
-export const MAX_NAME_LENGTH = 40;
-const MIN_PASSWORD = 8;
-/** bcrypt only uses the first 72 bytes, so refuse longer passwords rather than silently truncating. */
-const MAX_PASSWORD_BYTES = 72;
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Socket tokens only need to live long enough to open the connection. */
+const SOCKET_TOKEN_SECONDS = 120;
 
 // A fixed hash to compare against when the email is unknown, so both cases take the same time.
 const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", BCRYPT_ROUNDS);
 
 const toAuthUser = ({ id, name, email }: AuthUser): AuthUser => ({ id, name, email });
 
+/** Cleans a display name; empty string when there's nothing usable. */
 export function cleanName(value: unknown): string {
-  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, MAX_NAME_LENGTH) : "";
+  const result = displayName.safeParse(value);
+  return result.success ? result.data : "";
 }
 
 /** Reads one cookie from a raw Cookie header. */
@@ -47,28 +47,36 @@ export function readCookie(header: string | undefined, name: string): string | n
   return null;
 }
 
-function signSession(userId: string): string {
-  return jwt.sign({}, JWT_SECRET, { subject: userId, expiresIn: `${SESSION_DAYS}d`, algorithm: "HS256" });
+const findUser = (id: string) => prisma.user.findUnique({ where: { id }, select: { id: true, name: true, email: true } });
+
+/** Verifies a JWT for the given purpose and returns its user id. */
+function verify(token: string, audience: "session" | "socket"): string | null {
+  try {
+    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"], audience });
+    return typeof payload === "object" && typeof payload.sub === "string" ? payload.sub : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Resolves the user behind a Cookie header, or null for guests and bad or expired sessions. */
 export async function userFromCookieHeader(header: string | undefined): Promise<AuthUser | null> {
   const token = readCookie(header, SESSION_COOKIE);
-  if (!token) return null;
-  let userId: string | undefined;
-  try {
-    userId = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] }).sub as string | undefined;
-  } catch {
-    return null;
-  }
-  if (!userId) return null;
+  const userId = token ? verify(token, "session") : null;
   // Look the user up so a deleted account can't keep using an old token.
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true, email: true } });
-  return user ?? null;
+  return userId ? findUser(userId) : null;
+}
+
+/** Resolves the user behind a short-lived socket token (see GET /api/auth/socket-token). */
+export async function userFromSocketToken(token: unknown): Promise<AuthUser | null> {
+  if (typeof token !== "string" || token.length > 2048) return null;
+  const userId = verify(token, "socket");
+  return userId ? findUser(userId) : null;
 }
 
 function setSessionCookie(res: Response, userId: string) {
-  res.cookie(SESSION_COOKIE, signSession(userId), {
+  const token = jwt.sign({}, JWT_SECRET, { subject: userId, audience: "session", expiresIn: `${SESSION_DAYS}d`, algorithm: "HS256" });
+  res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
     secure: IS_PRODUCTION,
@@ -115,19 +123,9 @@ const authLimiter = rateLimit({
 export const authRouter = Router();
 
 authRouter.post("/register", authLimiter, async (req, res) => {
-  const name = cleanName(req.body?.name);
-  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-  const password = typeof req.body?.password === "string" ? req.body.password : "";
-
-  const fieldErrors: Record<string, string> = {};
-  if (!name) fieldErrors.name = "Enter your name.";
-  if (!EMAIL_PATTERN.test(email) || email.length > 254) fieldErrors.email = "Enter a valid email address.";
-  if (password.length < MIN_PASSWORD) fieldErrors.password = `Use at least ${MIN_PASSWORD} characters.`;
-  else if (Buffer.byteLength(password) > MAX_PASSWORD_BYTES) fieldErrors.password = "That password is too long.";
-  if (Object.keys(fieldErrors).length) {
-    res.status(400).json({ error: "Check the highlighted fields.", fieldErrors });
-    return;
-  }
+  const body = parseBody(RegisterBody, req.body, res);
+  if (!body) return;
+  const { name, email, password } = body;
 
   if (await prisma.user.findUnique({ where: { email }, select: { id: true } })) {
     res.status(409).json({ error: "An account with that email already exists.", fieldErrors: { email: "Already registered. Log in instead." } });
@@ -150,10 +148,10 @@ authRouter.post("/register", authLimiter, async (req, res) => {
 });
 
 authRouter.post("/login", authLimiter, async (req, res) => {
-  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-  const password = typeof req.body?.password === "string" ? req.body.password : "";
-  const user = email ? await prisma.user.findUnique({ where: { email } }) : null;
-  const valid = await bcrypt.compare(password, user?.passwordHash ?? DUMMY_HASH);
+  const body = parseBody(LoginBody, req.body, res);
+  if (!body) return;
+  const user = body.email ? await prisma.user.findUnique({ where: { email: body.email } }) : null;
+  const valid = await bcrypt.compare(body.password, user?.passwordHash ?? DUMMY_HASH);
   if (!user || !valid) {
     res.status(401).json({ error: "Incorrect email or password." });
     return;
@@ -170,4 +168,19 @@ authRouter.post("/logout", (_req, res) => {
 /** The signed-in user, or `{ user: null }` for guests (not an error: guests are welcome). */
 authRouter.get("/me", (req, res) => {
   res.json({ user: req.user ?? null });
+});
+
+/**
+ * A two-minute token the client passes when opening its socket. Lets the socket server
+ * identify the user even when it's on a different site from the web client (where the
+ * session cookie isn't sent). Guests get `{ token: null }`.
+ */
+authRouter.get("/socket-token", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!req.user) {
+    res.json({ token: null });
+    return;
+  }
+  const token = jwt.sign({}, JWT_SECRET, { subject: req.user.id, audience: "socket", expiresIn: SOCKET_TOKEN_SECONDS, algorithm: "HS256" });
+  res.json({ token });
 });

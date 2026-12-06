@@ -1,0 +1,50 @@
+// GENERATED from ../schema.prisma by `npm run db:sync-schema`. Edit that file, not this one.
+// PostgreSQL schema used in production (DATABASE_URL=postgresql://…).
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id           String    @id @default(cuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  createdAt    DateTime  @default(now())
+  meetings     Meeting[]
+}
+
+model Meeting {
+  id                 String        @id @default(cuid())
+  code               String        @unique
+  /// The account that created the meeting. They are host whenever they're in it.
+  hostId             String
+  host               User          @relation(fields: [hostId], references: [id], onDelete: Cascade)
+  locked             Boolean       @default(false)
+  waitingRoomEnabled Boolean       @default(false)
+  createdAt          DateTime      @default(now())
+  endedAt            DateTime?
+  messages           ChatMessage[]
+
+  @@index([hostId])
+}
+
+model ChatMessage {
+  id         String   @id @default(cuid())
+  meetingId  String
+  meeting    Meeting  @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+  /// Connection id of the sender at the time (lets the client mark its own messages).
+  senderId   String
+  senderName String
+  text       String
+  createdAt  DateTime @default(now())
+
+  @@index([meetingId, createdAt])
+}

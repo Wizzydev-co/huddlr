@@ -1,4 +1,7 @@
-export const SERVER_URL = import.meta.env.VITE_SERVER_URL ?? "http://localhost:4000";
+/** API base URL; empty means the same origin as the app. */
+export const API_URL = (import.meta.env.VITE_API_URL ?? "").replace(/\/+$/, "");
+/** Socket.IO URL; undefined means the same origin as the app. */
+export const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL ?? API_URL).replace(/\/+$/, "") || undefined;
 
 export class ApiError extends Error {
   constructor(
@@ -14,7 +17,7 @@ export class ApiError extends Error {
 export async function api<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`${SERVER_URL}${path}`, {
+    res = await fetch(`${API_URL}${path}`, {
       method: options.method ?? "GET",
       credentials: "include",
       headers: options.body === undefined ? undefined : { "Content-Type": "application/json" },

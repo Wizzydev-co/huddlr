@@ -12,9 +12,36 @@ import type {
 } from "../lib/signaling";
 import { socket } from "../lib/socket";
 
-const RTC_CONFIG: RTCConfiguration = {
+/** Used until the server sends its ICE servers (with TURN) when we join. */
+const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
 };
+
+/** How long a connection may stay "disconnected" before we restart ICE. */
+const DISCONNECT_GRACE_MS = 2500;
+/** ICE restart attempts before giving up (backing off between them). */
+const MAX_ICE_RESTARTS = 5;
+const STATS_INTERVAL_MS = 2000;
+
+/** Connection to one other participant, as shown on their tile. */
+export type PeerConnectionState = "connecting" | "connected" | "reconnecting" | "failed";
+
+export interface ConnectionQuality {
+  level: "good" | "fair" | "poor";
+  /** Round-trip time in milliseconds, if known. */
+  rttMs: number | null;
+  /** Share of incoming packets lost over the last few seconds (0–100). */
+  lossPercent: number;
+  /** Going through a TURN relay rather than directly. */
+  relayed: boolean;
+}
+
+function rateQuality(rttMs: number | null, lossPercent: number): ConnectionQuality["level"] {
+  const rtt = rttMs ?? 0;
+  if (lossPercent < 2 && rtt < 250) return "good";
+  if (lossPercent < 8 && rtt < 500) return "fair";
+  return "poor";
+}
 
 /**
  * Every connection carries exactly these transceivers, in this order (= m-line order on both sides).
@@ -51,6 +78,8 @@ export interface RemoteParticipant extends PeerInfo {
   stream: MediaStream | null;
   /** Their screen-share track (only shows a picture while they're sharing). */
   screenStream: MediaStream | null;
+  connection: PeerConnectionState;
+  quality: ConnectionQuality | null;
 }
 
 export interface UseWebRTCOptions {
@@ -77,6 +106,8 @@ export interface UseWebRTCResult {
   /** People in the waiting room (only sent to the host). */
   waiting: WaitingPerson[];
   host: HostActions;
+  /** False while the connection to the server is down (calls may keep going meanwhile). */
+  serverConnected: boolean;
   /** Everyone else in the room, in join order. */
   participants: RemoteParticipant[];
   /** Who is sharing their screen right now, if anyone (may be us). */
@@ -98,6 +129,13 @@ interface Peer {
   fallbackStreams: Record<"camera" | "screen", MediaStream>;
   /** ICE candidates that arrived before the remote description was set. */
   pendingCandidates: RTCIceCandidateInit[];
+  /** We sent the first offer, so we're the one who restarts ICE (avoids both sides offering at once). */
+  isOfferer: boolean;
+  everConnected: boolean;
+  restartAttempts: number;
+  restartTimer: number | undefined;
+  /** Packet counters from the previous stats sample, to work out recent loss. */
+  lastPackets: { lost: number; received: number } | null;
 }
 
 function roleOf(pc: RTCPeerConnection, transceiver: RTCRtpTransceiver): TrackRole | undefined {
@@ -120,6 +158,9 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
   const [hostId, setHostId] = useState<string | null>(null);
   const [settings, setSettings] = useState<RoomSettings>({ locked: false, waitingRoomEnabled: false });
   const [waiting, setWaiting] = useState<WaitingPerson[]>([]);
+  const [serverConnected, setServerConnected] = useState(socket.connected);
+  /** ICE servers from the server (TURN credentials included), set when we join. */
+  const rtcConfigRef = useRef<RTCConfiguration>(DEFAULT_RTC_CONFIG);
 
   // Latest options, readable from socket handlers without re-subscribing.
   const latest = useRef(options);
@@ -164,6 +205,8 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
           signedIn: false,
           stream: null,
           screenStream: null,
+          connection: "connecting",
+          quality: null,
         };
         return { ...prev, [id]: { ...current, ...patch, id } };
       });
@@ -172,6 +215,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     const removePeer = (peerId: string, keepParticipant = false) => {
       const peer = peers.get(peerId);
       if (peer) {
+        window.clearTimeout(peer.restartTimer);
         peer.pc.onicecandidate = null;
         peer.pc.ontrack = null;
         peer.pc.onconnectionstatechange = null;
@@ -190,11 +234,16 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
 
     const createPeer = (peerId: string, asOfferer: boolean): Peer => {
       removePeer(peerId, true);
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(rtcConfigRef.current);
       const peer: Peer = {
         pc,
         fallbackStreams: { camera: new MediaStream(), screen: new MediaStream() },
         pendingCandidates: [],
+        isOfferer: asOfferer,
+        everConnected: false,
+        restartAttempts: 0,
+        restartTimer: undefined,
+        lastPackets: null,
       };
       peers.set(peerId, peer);
 
@@ -220,11 +269,75 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
         upsertParticipant(peerId, group === "screen" ? { screenStream: remote } : { stream: remote });
       };
 
-      pc.onconnectionstatechange = () => {
-        console.log(`[webrtc] ${peerId} ${pc.connectionState}`);
-      };
+      pc.onconnectionstatechange = () => onConnectionState(peerId, peer);
 
       return peer;
+    };
+
+    const setConnection = (peerId: string, connection: PeerConnectionState) =>
+      setParticipants((prev) => (prev[peerId] && prev[peerId].connection !== connection ? { ...prev, [peerId]: { ...prev[peerId], connection } } : prev));
+
+    /** Watches each connection: brief drops get a grace period, then we restart ICE. */
+    const onConnectionState = (peerId: string, peer: Peer) => {
+      if (peers.get(peerId) !== peer) return;
+      const state = peer.pc.connectionState;
+      console.log(`[webrtc] ${peerId} ${state}`);
+      switch (state) {
+        case "connected":
+          peer.everConnected = true;
+          peer.restartAttempts = 0;
+          window.clearTimeout(peer.restartTimer);
+          peer.restartTimer = undefined;
+          setConnection(peerId, "connected");
+          break;
+        case "disconnected":
+          // Often recovers by itself (a Wi-Fi blip); restart if it doesn't.
+          setConnection(peerId, "reconnecting");
+          window.clearTimeout(peer.restartTimer);
+          peer.restartTimer = window.setTimeout(() => restartIce(peerId, peer), DISCONNECT_GRACE_MS);
+          break;
+        case "failed":
+          setConnection(peerId, "reconnecting");
+          window.clearTimeout(peer.restartTimer);
+          void restartIce(peerId, peer);
+          break;
+        case "new":
+        case "connecting":
+          setConnection(peerId, peer.everConnected ? "reconnecting" : "connecting");
+          break;
+      }
+    };
+
+    /** New ICE candidates over the same connection: tracks and transceivers stay as they are. */
+    const restartIce = async (peerId: string, peer: Peer) => {
+      if (disposed || peers.get(peerId) !== peer) return;
+      const state = peer.pc.connectionState;
+      if (state === "connected" || state === "closed") return;
+      // Only the side that made the first offer restarts; the other answers its new offer.
+      if (!peer.isOfferer) {
+        peer.restartTimer = window.setTimeout(() => {
+          if (peers.get(peerId) === peer && peer.pc.connectionState !== "connected") setConnection(peerId, "failed");
+        }, 20_000);
+        return;
+      }
+      if (peer.restartAttempts >= MAX_ICE_RESTARTS) {
+        setConnection(peerId, "failed");
+        return;
+      }
+      peer.restartAttempts++;
+      console.log(`[webrtc] ${peerId} restarting ICE (attempt ${peer.restartAttempts})`);
+      try {
+        if (peer.pc.signalingState !== "stable") await peer.pc.setLocalDescription({ type: "rollback" });
+        peer.pc.restartIce();
+        const offer = await peer.pc.createOffer({ iceRestart: true });
+        await peer.pc.setLocalDescription(offer);
+        socket.emit("offer", { to: peerId, sdp: peer.pc.localDescription!.toJSON() });
+      } catch (err) {
+        console.warn("[webrtc] ICE restart failed", peerId, err);
+      }
+      // Try again (with back-off) if this round doesn't connect.
+      window.clearTimeout(peer.restartTimer);
+      peer.restartTimer = window.setTimeout(() => restartIce(peerId, peer), 4000 * peer.restartAttempts);
     };
 
     const setRemoteDescription = async (peer: Peer, sdp: RTCSessionDescriptionInit) => {
@@ -244,6 +357,16 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     const onOffer: ServerToClientEvents["offer"] = async ({ from, sdp }) => {
       if (disposed || !joinedRef.current) return;
       try {
+        // An offer on a connection we already have is an ICE restart: answer it in place.
+        const existing = peers.get(from);
+        if (existing && existing.pc.signalingState !== "closed" && existing.pc.remoteDescription) {
+          if (existing.pc.signalingState !== "stable") await existing.pc.setLocalDescription({ type: "rollback" });
+          await setRemoteDescription(existing, sdp);
+          const answer = await existing.pc.createAnswer();
+          await existing.pc.setLocalDescription(answer);
+          socket.emit("answer", { to: from, sdp: existing.pc.localDescription!.toJSON() });
+          return;
+        }
         const peer = createPeer(from, false);
         await setRemoteDescription(peer, sdp);
         // The offer created one transceiver per m-line, in ROLES order; send our tracks on them.
@@ -354,6 +477,10 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
         setSelfId(socket.id ?? null);
         setSharerId(result.sharerId);
         setHostId(result.hostId);
+        rtcConfigRef.current = {
+          iceServers: result.ice.iceServers.length ? result.ice.iceServers : DEFAULT_RTC_CONFIG.iceServers,
+          iceTransportPolicy: result.ice.iceTransportPolicy,
+        };
         setSettings(result.settings);
         setHandRaisedAt(null);
         changeStatus("in-room");
@@ -367,11 +494,35 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     // After a reconnect we have a new socket id and the others have dropped us,
     // so start over with fresh connections.
     const onReconnect = () => {
+      setServerConnected(true);
       if (FINAL.includes(statusRef.current)) return;
       joinedRef.current = false;
       [...peers.keys()].forEach((id) => removePeer(id));
       join();
     };
+    // Calls can carry on peer to peer while the server connection is down; we rebuild on reconnect.
+    const onDisconnect = () => setServerConnected(false);
+
+    // Closing the tab: tell the server and the others right away rather than after a timeout.
+    const onPageHide = () => dispose();
+    // Coming back from the back/forward cache: the meeting state is stale, so start over.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+
+    // Connection quality for each participant, from the browser's WebRTC stats.
+    const statsTimer = window.setInterval(() => {
+      for (const [peerId, peer] of peers) {
+        if (peer.pc.connectionState !== "connected") continue;
+        void sampleQuality(peer).then((quality) => {
+          if (!quality || peers.get(peerId) !== peer) return;
+          setParticipants((prev) => (prev[peerId] ? { ...prev, [peerId]: { ...prev[peerId], quality } } : prev));
+        });
+      }
+    }, STATS_INTERVAL_MS);
 
     socket.on("offer", onOffer);
     socket.on("answer", onAnswer);
@@ -389,6 +540,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     socket.on("removed", onRemoved);
     socket.on("meeting-ended", onMeetingEnded);
     socket.on("connect", onReconnect);
+    socket.on("disconnect", onDisconnect);
 
     // If the socket isn't connected yet, onReconnect joins once it is.
     if (socket.connected) join();
@@ -412,6 +564,11 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
       socket.off("removed", onRemoved);
       socket.off("meeting-ended", onMeetingEnded);
       socket.off("connect", onReconnect);
+      socket.off("disconnect", onDisconnect);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
+      window.clearInterval(statsTimer);
       [...peers.keys()].forEach((id) => removePeer(id));
       // Socket.IO delivers in order, so this lands after our join even if its ack hasn't arrived.
       // The server also releases our screen-share slot and lowers our hand.
@@ -502,6 +659,7 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     settings,
     waiting,
     host,
+    serverConnected,
     participants: Object.values(participants),
     sharerId,
     handRaisedAt,
@@ -510,4 +668,40 @@ export function useWebRTC(options: UseWebRTCOptions): UseWebRTCResult {
     setHandRaised,
     leave,
   };
+}
+
+/** Round-trip time, recent packet loss and relay use for one connection. */
+async function sampleQuality(peer: Peer): Promise<ConnectionQuality | null> {
+  let stats: RTCStatsReport;
+  try {
+    stats = await peer.pc.getStats();
+  } catch {
+    return null;
+  }
+  let rttMs: number | null = null;
+  let relayed = false;
+  let lost = 0;
+  let received = 0;
+  let selectedPairId: string | undefined;
+  stats.forEach((report) => {
+    if (report.type === "transport" && report.selectedCandidatePairId) selectedPairId = report.selectedCandidatePairId;
+  });
+  stats.forEach((report) => {
+    if (report.type === "candidate-pair" && (report.id === selectedPairId || (!selectedPairId && report.nominated && report.state === "succeeded"))) {
+      if (typeof report.currentRoundTripTime === "number") rttMs = Math.round(report.currentRoundTripTime * 1000);
+      const local = stats.get(report.localCandidateId);
+      const remote = stats.get(report.remoteCandidateId);
+      relayed = local?.candidateType === "relay" || remote?.candidateType === "relay";
+    }
+    if (report.type === "inbound-rtp") {
+      lost += report.packetsLost ?? 0;
+      received += report.packetsReceived ?? 0;
+    }
+  });
+  const previous = peer.lastPackets;
+  peer.lastPackets = { lost, received };
+  const dLost = previous ? Math.max(0, lost - previous.lost) : 0;
+  const dReceived = previous ? Math.max(0, received - previous.received) : 0;
+  const lossPercent = dLost + dReceived > 0 ? Math.round((dLost / (dLost + dReceived)) * 1000) / 10 : 0;
+  return { level: rateQuality(rttMs, lossPercent), rttMs, lossPercent, relayed };
 }

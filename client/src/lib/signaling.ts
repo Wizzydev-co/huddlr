@@ -39,8 +39,14 @@ export interface ChatMessage {
 
 export type JoinError = "room-full" | "invalid-room" | "not-found" | "ended" | "locked" | "removed";
 
+/** ICE servers (STUN, plus TURN with short-lived credentials) the server hands out when you join. */
+export interface IceConfig {
+  iceServers: RTCIceServer[];
+  iceTransportPolicy: RTCIceTransportPolicy;
+}
+
 export type JoinResult =
-  | { status: "joined"; peers: PeerInfo[]; sharerId: string | null; hostId: string | null; settings: RoomSettings }
+  | { status: "joined"; peers: PeerInfo[]; sharerId: string | null; hostId: string | null; settings: RoomSettings; ice: IceConfig }
   /** The waiting room is on: wait for "admitted" (then join again) or "denied". */
   | { status: "waiting" }
   | { status: "rejected"; error: JoinError };

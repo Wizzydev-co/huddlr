@@ -1,11 +1,13 @@
 import { randomInt } from "node:crypto";
 import { Router } from "express";
 import { requireUser } from "./auth.js";
+import { IS_PRODUCTION } from "./config.js";
 import { prisma } from "./db.js";
+import { rateLimit } from "./rateLimit.js";
+import { CreateMeetingBody, MeetingCode, parseBody } from "./validation.js";
 
 // No vowels or look-alike letters, so codes don't spell words and are easy to read aloud.
 const ALPHABET = "bcdfghjkmnpqrstvwxz";
-export const MEETING_CODE_PATTERN = /^[a-z0-9-]{3,64}$/;
 
 /** A short meeting code like "kfp-twzq-mhd" (~6e12 combinations). */
 function generateCode(): string {
@@ -15,9 +17,13 @@ function generateCode(): string {
 
 export const meetingsRouter = Router();
 
+const createLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: IS_PRODUCTION ? 60 : 1000, message: "Too many meetings created. Try again later." });
+
 /** Signed-in users create meetings and become their host. */
-meetingsRouter.post("/", requireUser, async (req, res) => {
-  const waitingRoomEnabled = req.body?.waitingRoomEnabled === true;
+meetingsRouter.post("/", requireUser, createLimiter, async (req, res) => {
+  const body = parseBody(CreateMeetingBody, req.body, res);
+  if (!body) return;
+  const { waitingRoomEnabled } = body;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const meeting = await prisma.meeting.create({
@@ -34,8 +40,9 @@ meetingsRouter.post("/", requireUser, async (req, res) => {
 
 /** Public details for the lobby: does it exist, has it ended, who hosts it. */
 meetingsRouter.get("/:code", async (req, res) => {
-  const code = req.params.code.toLowerCase();
-  const meeting = MEETING_CODE_PATTERN.test(code)
+  const parsed = MeetingCode.safeParse(req.params.code);
+  const code = parsed.success ? parsed.data : "";
+  const meeting = parsed.success
     ? await prisma.meeting.findUnique({ where: { code }, include: { host: { select: { name: true } } } })
     : null;
   if (!meeting) {

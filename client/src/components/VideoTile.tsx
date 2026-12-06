@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { ConnectionQuality, PeerConnectionState } from "../hooks/useWebRTC";
 import { HandIcon, MicOffIcon } from "./Icons";
 
 interface VideoTileProps {
@@ -23,8 +24,44 @@ interface VideoTileProps {
   sinkId?: string;
   /** Text over the avatar while there's no picture yet, e.g. "Connecting…". */
   placeholder?: string;
+  /** Connection to this participant; "reconnecting" and "failed" cover the tile with a notice. */
+  connection?: PeerConnectionState;
+  /** Shows signal bars in the corner. */
+  quality?: ConnectionQuality | null;
   className?: string;
   children?: React.ReactNode;
+}
+
+const QUALITY_LABEL = { good: "Good connection", fair: "Fair connection", poor: "Poor connection" } as const;
+const QUALITY_COLOR = { good: "bg-emerald-400", fair: "bg-amber-400", poor: "bg-danger" } as const;
+
+/** Three signal bars, filled by quality, with the numbers in a tooltip. */
+function QualityBars({ quality }: { quality: ConnectionQuality }) {
+  const filled = quality.level === "good" ? 3 : quality.level === "fair" ? 2 : 1;
+  const details = [
+    QUALITY_LABEL[quality.level],
+    quality.rttMs !== null ? `${quality.rttMs} ms round trip` : null,
+    `${quality.lossPercent}% packet loss`,
+    quality.relayed ? "via TURN relay" : "direct",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <span
+      data-quality={quality.level}
+      title={details}
+      className="absolute right-2 top-2 flex h-6 items-end gap-0.5 rounded-md bg-black/60 px-1.5 py-1"
+    >
+      {[1, 2, 3].map((bar) => (
+        <span
+          key={bar}
+          className={`w-1 rounded-sm ${bar <= filled ? QUALITY_COLOR[quality.level] : "bg-white/25"}`}
+          style={{ height: `${bar * 4 + 2}px` }}
+        />
+      ))}
+      <span className="sr-only">{details}</span>
+    </span>
+  );
 }
 
 export default function VideoTile({
@@ -39,6 +76,8 @@ export default function VideoTile({
   fit = "cover",
   sinkId,
   placeholder,
+  connection,
+  quality,
   className = "aspect-video",
   children,
 }: VideoTileProps) {
@@ -63,6 +102,7 @@ export default function VideoTile({
     <div
       data-tile={label}
       data-speaking={speaking || undefined}
+      data-connection={connection}
       className={`relative overflow-hidden rounded-xl border bg-surface-raised transition-[border-color,box-shadow] duration-200 ${
         speaking ? "border-accent shadow-[0_0_0_2px_var(--color-accent)]" : "border-border"
       } ${className}`}
@@ -99,6 +139,19 @@ export default function VideoTile({
         )}
         <span className="truncate">{label}</span>
       </span>
+      {quality && connection === "connected" && <QualityBars quality={quality} />}
+      {(connection === "reconnecting" || connection === "failed") && (
+        <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/60 text-sm">
+          {connection === "reconnecting" ? (
+            <>
+              <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" aria-hidden />
+              Reconnecting…
+            </>
+          ) : (
+            <>Connection lost</>
+          )}
+        </div>
+      )}
       {children}
     </div>
   );

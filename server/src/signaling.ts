@@ -1,7 +1,19 @@
 import type { Server, Socket } from "socket.io";
-import { cleanName, userFromCookieHeader, type AuthUser } from "./auth.js";
+import { userFromCookieHeader, userFromSocketToken, type AuthUser } from "./auth.js";
 import { prisma } from "./db.js";
-import { MEETING_CODE_PATTERN } from "./meetings.js";
+import { iceConfigFor, type IceConfig } from "./ice.js";
+import {
+  CandidatePayload,
+  ChatPayload,
+  HandPayload,
+  JoinPayload,
+  LockPayload,
+  MAX_MESSAGE_LENGTH,
+  PeerPayload,
+  SignalPayload,
+  StatePayload,
+  WaitingRoomPayload,
+} from "./validation.js";
 
 /** Minimal shapes of the WebRTC payloads the server relays (it never inspects them). */
 export interface SessionDescription {
@@ -55,8 +67,22 @@ export interface ChatMessage {
 
 export type JoinError = "room-full" | "invalid-room" | "not-found" | "ended" | "locked" | "removed";
 
+export interface IceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
 export type JoinResult =
-  | { status: "joined"; peers: PeerInfo[]; sharerId: string | null; hostId: string | null; settings: RoomSettings }
+  | {
+      status: "joined";
+      peers: PeerInfo[];
+      sharerId: string | null;
+      hostId: string | null;
+      settings: RoomSettings;
+      /** STUN/TURN servers (with short-lived credentials) for this participant's connections. */
+      ice: { iceServers: IceServer[]; iceTransportPolicy: "all" | "relay" };
+    }
   /** The waiting room is on: wait for "admitted" (then join again) or "denied". */
   | { status: "waiting" }
   | { status: "rejected"; error: JoinError };
@@ -145,25 +171,12 @@ interface Room {
 /** 1-to-1 calls for now. Raise this when the client moves to a mesh or SFU. */
 export const MAX_PEERS_PER_ROOM = 2;
 
-const MAX_MESSAGE_LENGTH = 1000;
 const CHAT_HISTORY = 200;
 /** At most this many chat messages per socket in any rolling window. */
 const CHAT_BURST = { count: 10, windowMs: 10_000 };
 
 type AppServer = Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
 type AppSocket = Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
-
-/** Keep only well-typed fields from a client-sent partial state. */
-function cleanPartialState(input: unknown): Partial<PeerState> {
-  if (!input || typeof input !== "object") return {};
-  const raw = input as Record<string, unknown>;
-  const out: Partial<PeerState> = {};
-  const name = cleanName(raw.name);
-  if (name) out.name = name;
-  if (typeof raw.audioEnabled === "boolean") out.audioEnabled = raw.audioEnabled;
-  if (typeof raw.videoEnabled === "boolean") out.videoEnabled = raw.videoEnabled;
-  return out;
-}
 
 const noop = () => {};
 
@@ -273,7 +286,9 @@ export function registerSignaling(io: AppServer) {
   // Identify the user from the session cookie. Anyone without one is a guest.
   io.use(async (socket, next) => {
     try {
-      socket.data.user = await userFromCookieHeader(socket.handshake.headers.cookie);
+      // A short-lived token from GET /api/auth/socket-token (works across sites), else the session cookie.
+      const token = (socket.handshake.auth as { token?: unknown } | undefined)?.token;
+      socket.data.user = (token ? await userFromSocketToken(token) : null) ?? (await userFromCookieHeader(socket.handshake.headers.cookie));
       next();
     } catch (err) {
       next(err as Error);
@@ -294,15 +309,17 @@ export function registerSignaling(io: AppServer) {
     socket.on("join-room", async (payload, ack) => {
       if (typeof ack !== "function") return;
       const reject = (error: JoinError) => ack({ status: "rejected", error });
-      const code = typeof payload?.roomId === "string" ? payload.roomId.toLowerCase() : "";
-      if (!MEETING_CODE_PATTERN.test(code)) return reject("invalid-room");
+      const parsed = JoinPayload.safeParse(payload);
+      if (!parsed.success) return reject("invalid-room");
+      const code = parsed.data.roomId;
 
       const user = socket.data.user;
       const state: PeerState = {
-        name: cleanName(payload.name) || user?.name || "Guest",
-        audioEnabled: payload.audioEnabled === true,
-        videoEnabled: payload.videoEnabled === true,
+        name: parsed.data.name || user?.name || "Guest",
+        audioEnabled: parsed.data.audioEnabled,
+        videoEnabled: parsed.data.videoEnabled,
       };
+      const iceFor = () => iceConfigFor(user?.id ?? socket.id);
 
       // Already in this meeting: just refresh our state.
       if (socket.data.roomCode === code) {
@@ -314,13 +331,16 @@ export function registerSignaling(io: AppServer) {
           sharerId: room.sharerId,
           hostId: room.hostId,
           settings: room.settings,
+          ice: await iceFor(),
         });
       }
       if (socket.data.roomCode) leaveRoom(socket);
 
       let loaded: Awaited<ReturnType<typeof loadRoom>>;
+      let ice: IceConfig;
       try {
-        loaded = await loadRoom(code);
+        // Everything async happens here, so the checks below run without interruption.
+        [loaded, ice] = await Promise.all([loadRoom(code), iceFor()]);
       } catch (err) {
         console.error(`[room ${code}] failed to load`, err);
         return reject("not-found");
@@ -381,28 +401,36 @@ export function registerSignaling(io: AppServer) {
       // The meeting's owner always gets the host role back when they arrive.
       if (isOwner) setHost(room, socket.id);
       console.log(`[room ${code}] ${socket.id} joined as "${state.name}" (${room.members.length} in room)`);
-      ack({ status: "joined", peers, sharerId: room.sharerId, hostId: room.hostId, settings: room.settings });
+      ack({ status: "joined", peers, sharerId: room.sharerId, hostId: room.hostId, settings: room.settings, ice });
       if (room.hostId === socket.id) sendWaitingList(room);
     });
 
     socket.on("update-state", (payload) => {
       const room = currentRoom();
       if (!room || !socket.data.state) return;
-      const changes = cleanPartialState(payload);
+      const parsed = StatePayload.safeParse(payload);
+      if (!parsed.success) return;
+      const changes: Partial<PeerState> = { ...parsed.data };
+      if (!changes.name) delete changes.name;
       if (!Object.keys(changes).length) return;
       socket.data.state = { ...socket.data.state, ...changes };
       socket.to(room.code).emit("peer-updated", { id: socket.id, ...changes });
     });
 
     // ---------- WebRTC signaling (only between sockets in the same meeting) ----------
-    socket.on("offer", ({ to, sdp }) => {
-      if (isRoommate(to)) io.to(to).emit("offer", { from: socket.id, sdp });
+    socket.on("offer", (payload) => {
+      const parsed = SignalPayload.safeParse(payload);
+      if (parsed.success && isRoommate(parsed.data.to)) io.to(parsed.data.to).emit("offer", { from: socket.id, sdp: parsed.data.sdp });
     });
-    socket.on("answer", ({ to, sdp }) => {
-      if (isRoommate(to)) io.to(to).emit("answer", { from: socket.id, sdp });
+    socket.on("answer", (payload) => {
+      const parsed = SignalPayload.safeParse(payload);
+      if (parsed.success && isRoommate(parsed.data.to)) io.to(parsed.data.to).emit("answer", { from: socket.id, sdp: parsed.data.sdp });
     });
-    socket.on("ice-candidate", ({ to, candidate }) => {
-      if (isRoommate(to)) io.to(to).emit("ice-candidate", { from: socket.id, candidate });
+    socket.on("ice-candidate", (payload) => {
+      const parsed = CandidatePayload.safeParse(payload);
+      if (parsed.success && isRoommate(parsed.data.to)) {
+        io.to(parsed.data.to).emit("ice-candidate", { from: socket.id, candidate: parsed.data.candidate });
+      }
     });
 
     // ---------- Screen sharing: one sharer per meeting ----------
@@ -428,7 +456,7 @@ export function registerSignaling(io: AppServer) {
     socket.on("set-hand", (payload, ack) => {
       const room = currentRoom();
       if (!room) return;
-      const raised = payload?.raised === true;
+      const raised = HandPayload.safeParse(payload).data?.raised === true;
       // Keep the original time if it was already up, so the queue order is stable.
       const handRaisedAt = raised ? (socket.data.handRaisedAt ?? Date.now()) : null;
       socket.data.handRaisedAt = handRaisedAt;
@@ -440,7 +468,7 @@ export function registerSignaling(io: AppServer) {
     socket.on("chat-send", async (payload, ack) => {
       const room = currentRoom();
       if (typeof ack !== "function" || !room) return;
-      const text = typeof payload?.text === "string" ? payload.text.trim() : "";
+      const text = ChatPayload.safeParse(payload).data?.text.trim() ?? "";
       if (!text) return ack({ ok: false, error: "empty" });
       if (text.length > MAX_MESSAGE_LENGTH) return ack({ ok: false, error: "too-long" });
 
@@ -516,14 +544,14 @@ export function registerSignaling(io: AppServer) {
 
     /** Another participant in the host's meeting. */
     const memberTarget = (room: Room, payload: unknown) => {
-      const peerId = (payload as { peerId?: unknown } | null)?.peerId;
-      if (typeof peerId !== "string" || peerId === socket.id || !room.members.includes(peerId)) return null;
+      const peerId = PeerPayload.safeParse(payload).data?.peerId;
+      if (!peerId || peerId === socket.id || !room.members.includes(peerId)) return null;
       return socketOf(peerId) ?? null;
     };
 
     const waitingTarget = (room: Room, payload: unknown) => {
-      const peerId = (payload as { peerId?: unknown } | null)?.peerId;
-      if (typeof peerId !== "string" || !room.waiting.has(peerId)) return null;
+      const peerId = PeerPayload.safeParse(payload).data?.peerId;
+      if (!peerId || !room.waiting.has(peerId)) return null;
       return socketOf(peerId) ?? null;
     };
 
@@ -587,8 +615,8 @@ export function registerSignaling(io: AppServer) {
     socket.on(
       "host:set-locked",
       hostOnly(async (room, payload) => {
-        const locked = (payload as { locked?: unknown } | null)?.locked;
-        if (typeof locked !== "boolean") return { ok: false, error: "invalid-target" };
+        const locked = LockPayload.safeParse(payload).data?.locked;
+        if (locked === undefined) return { ok: false, error: "invalid-target" };
         await prisma.meeting.update({ where: { id: room.meetingId }, data: { locked } });
         room.settings = { ...room.settings, locked };
         io.to(room.code).emit("settings-changed", room.settings);
@@ -599,8 +627,8 @@ export function registerSignaling(io: AppServer) {
     socket.on(
       "host:set-waiting-room",
       hostOnly(async (room, payload) => {
-        const enabled = (payload as { enabled?: unknown } | null)?.enabled;
-        if (typeof enabled !== "boolean") return { ok: false, error: "invalid-target" };
+        const enabled = WaitingRoomPayload.safeParse(payload).data?.enabled;
+        if (enabled === undefined) return { ok: false, error: "invalid-target" };
         await prisma.meeting.update({ where: { id: room.meetingId }, data: { waitingRoomEnabled: enabled } });
         room.settings = { ...room.settings, waitingRoomEnabled: enabled };
         // Turning it off lets everyone who was waiting in.

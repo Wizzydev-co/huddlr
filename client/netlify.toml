@@ -1,0 +1,32 @@
+# Netlify: set the site's base directory to "client". Replace YOUR-SERVER with your Render/Railway
+# host, and set VITE_SOCKET_URL to the same https:// URL in the site's environment variables.
+[build]
+  base = "client"
+  command = "cd .. && npm ci --workspace client --include-workspace-root && cd client && npm run build"
+  publish = "dist"
+
+# The API goes through Netlify, so the login cookie stays first-party. Socket.IO connects
+# straight to the server (VITE_SOCKET_URL) and signs in with a short-lived token instead.
+[[redirects]]
+  from = "/api/*"
+  to = "https://YOUR-SERVER.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Permissions-Policy = "camera=(self), microphone=(self), display-capture=(self), geolocation=()"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"
+    X-Frame-Options = "DENY"

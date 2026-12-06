@@ -178,6 +178,8 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
           speaking={speakerId === p.id}
           sinkId={media.selected.audioOutputId ?? ""}
           placeholder={p.stream ? undefined : "Connecting…"}
+          connection={p.connection}
+          quality={p.quality}
           className={tileClass}
         />
       ))}
@@ -231,6 +233,13 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
                 Stop presenting
               </button>
             )}
+          </div>
+        )}
+
+        {!rtc.serverConnected && status !== "joining" && (
+          <div role="status" data-testid="server-reconnecting" className="flex items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-sm">
+            <span className="h-4 w-4 animate-spin rounded-full border-2 border-amber-400/30 border-t-amber-400" aria-hidden />
+            Lost touch with the server. Reconnecting…
           </div>
         )}
 

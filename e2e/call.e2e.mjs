@@ -253,6 +253,25 @@ async function serverChecks() {
     hSide.disconnect();
     forged.disconnect();
 
+    // Socket tokens: how a client on another site (no cookie) identifies the user.
+    const tokenRes = await http("/api/auth/socket-token", { cookie: hana.cookie });
+    const guestToken = await http("/api/auth/socket-token");
+    check("Socket token: signed-in users get one, guests get null", typeof tokenRes.data.token === "string" && guestToken.data.token === null);
+    const tokenSide = await createMeeting(hana.cookie);
+    const viaToken = connectSocket(SERVER, { transports: ["websocket"], forceNew: true, auth: { token: tokenRes.data.token } });
+    sockets.push(viaToken);
+    await new Promise((r) => viaToken.once("connect", r));
+    const tokenJoin = await joinAs(viaToken, tokenSide, "Hana");
+    check("Socket token: identifies the user without a cookie (they're the host)", tokenJoin.status === "joined" && tokenJoin.hostId === viaToken.id);
+    check("Socket: the join reply carries ICE servers", Array.isArray(tokenJoin.ice?.iceServers) && tokenJoin.ice.iceServers.length > 0 && ["all", "relay"].includes(tokenJoin.ice.iceTransportPolicy), JSON.stringify(tokenJoin.ice?.iceServers.map((s) => s.urls)));
+    const badToken = connectSocket(SERVER, { transports: ["websocket"], forceNew: true, auth: { token: "nope" } });
+    sockets.push(badToken);
+    await new Promise((r) => badToken.once("connect", r));
+    const badJoin = await joinAs(badToken, tokenSide, "Mallory");
+    check("Socket token: a bad token just means guest", badJoin.status === "joined" && badJoin.hostId === viaToken.id);
+    viaToken.disconnect();
+    badToken.disconnect();
+
     // Screen share lock, chat rules and hands (as before, now in a real meeting).
     const firstShare = await ask(h, "start-share");
     const secondShare = await ask(g1, "start-share");
@@ -634,7 +653,7 @@ try {
   }, POLL).then((h) => h.jsonValue(), () => null);
   check("Chat: message shows sender name and time", received?.text.startsWith("Alice") && received.time, JSON.stringify(received?.text));
   check("Chat: links are clickable, trailing punctuation left out", received?.href === "https://example.com/deck" && received.target === "_blank", received?.href);
-  check("Chat: badge clears when the panel opens", !(await b.$("[data-testid=chat-unread]")));
+  check("Chat: badge clears when the panel opens", await b.waitForFunction(() => !document.querySelector("[data-testid=chat-unread]"), POLL).then(() => true, () => false));
   for (let i = 1; i <= 8; i++) {
     // Long enough to wrap, so the log overflows and has to scroll.
     await a.evaluate((i) => {
@@ -719,9 +738,66 @@ try {
   check("Sharing needs no renegotiation", JSON.stringify(offersBeforeShare) === JSON.stringify(offersAfterShare));
   check("Present: Bob can share once Alice has stopped", !(await b.$eval("button[aria-label=Present]", (el) => el.disabled)));
 
-  await b.close();
-  const aWaiting = await a.waitForSelector("::-p-text(Waiting for others...)", POLL).then(() => true, () => false);
-  check("Closing Bob's tab removes him for Alice", aWaiting);
+  // ---------- Reliability ----------
+  const quality = await a.waitForSelector("[data-tile=Bob] [data-quality]", POLL).then((el) => el.evaluate((e) => ({ level: e.dataset.quality, title: e.title })), () => null);
+  check("Quality: Bob's tile shows connection quality from getStats", ["good", "fair", "poor"].includes(quality?.level) && /packet loss/.test(quality.title), JSON.stringify(quality));
+
+  // Pretend both ends saw the connection fail: the original offerer restarts ICE.
+  const offersBeforeRestart = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
+  const failConnection = (p) => p.evaluate(() => {
+    const pc = window.__pcs.find((x) => x.connectionState === "connected");
+    window.__failedPc = pc;
+    Object.defineProperty(pc, "connectionState", { get: () => "failed", configurable: true });
+    pc.dispatchEvent(new Event("connectionstatechange"));
+  });
+  await failConnection(a);
+  await failConnection(b);
+  const reconnectingShown = await Promise.all([
+    a.waitForFunction(() => document.querySelector("[data-tile=Bob]")?.innerText.includes("Reconnecting…"), POLL).then(() => true, () => false),
+    b.waitForFunction(() => document.querySelector("[data-tile=Alice]")?.innerText.includes("Reconnecting…"), POLL).then(() => true, () => false),
+  ]);
+  check("ICE: a failed connection shows Reconnecting… on the tile", reconnectingShown.every(Boolean));
+  const restarted = await Promise.race([
+    a.waitForFunction((n) => window.__offers > n, POLL, offersBeforeRestart[0]).then(() => true, () => false),
+    b.waitForFunction((n) => window.__offers > n, POLL, offersBeforeRestart[1]).then(() => true, () => false),
+  ]);
+  check("ICE: one side sends an ICE-restart offer", restarted);
+  await sleep(1500); // let the restart offer/answer finish
+  const recover = (p) => p.evaluate(() => {
+    const pc = window.__failedPc;
+    delete pc.connectionState; // back to the real state
+    pc.dispatchEvent(new Event("connectionstatechange"));
+    return pc.connectionState;
+  });
+  const realStates = [await recover(a), await recover(b)];
+  const iceRecovered = await Promise.all([
+    a.waitForFunction(() => document.querySelector("[data-tile=Bob]")?.dataset.connection === "connected", POLL).then(() => true, () => false),
+    b.waitForFunction(() => document.querySelector("[data-tile=Alice]")?.dataset.connection === "connected", POLL).then(() => true, () => false),
+  ]);
+  check("ICE: after the restart the same connection carries on and the notice clears", iceRecovered.every(Boolean) && realStates.every((st) => st === "connected"), JSON.stringify(realStates));
+  const restartFrames = (await inbound(b)).frames;
+  await sleep(1500);
+  check("ICE: video keeps flowing after the restart", (await inbound(b)).frames > restartFrames + 10);
+
+  // Drop Bob's server connection: he rejoins and the call is rebuilt.
+  const bobPcsBefore = await b.evaluate(() => window.__pcs.length);
+  await b.evaluate(() => window.__socket.io.engine.close());
+  const rebuilt = await b.waitForFunction(
+    (n) => window.__pcs.length > n && window.__pcs.slice(n).some((pc) => pc.connectionState === "connected"),
+    { polling: 250, timeout: 20000 }, bobPcsBefore,
+  ).then(() => true, () => false);
+  check("Socket drop: Bob rejoins automatically and the connection is rebuilt", rebuilt);
+  const aliceSeesBob = await a.waitForFunction(() => {
+    const tile = document.querySelector("[data-tile=Bob]");
+    const v = tile?.querySelector("video");
+    return tile?.dataset.connection === "connected" && v && v.videoWidth > 0;
+  }, POLL).then(() => true, () => false);
+  check("Socket drop: Alice sees Bob again, with video", aliceSeesBob);
+  check("Socket drop: the server-reconnecting notice is gone", !(await b.$("[data-testid=server-reconnecting]")));
+
+  await b.close({ runBeforeUnload: true });
+  const aWaiting = await a.waitForSelector("::-p-text(Waiting for others...)", { polling: 250, timeout: 5000 }).then(() => true, () => false);
+  check("Closing Bob's tab removes him for Alice right away", aWaiting);
 
   // ---------- Host controls in the browser ----------
   const joinAsGuest = async (label, name, page) => {

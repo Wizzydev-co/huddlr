@@ -22,21 +22,14 @@ const EnvSchema = z.object({
   /** Serve the built web client from this folder (one service for everything). */
   SERVE_CLIENT: z.string().optional(),
 
-  // ICE (see README → "TURN servers")
-  STUN_URLS: z
-    .string()
-    .default("stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302")
-    .transform((value) => value.split(",").map((s) => s.trim()).filter(Boolean)),
-  TURN_URLS: list,
-  TURN_USERNAME: z.string().optional(),
-  TURN_CREDENTIAL: z.string().optional(),
-  /** coturn `static-auth-secret`: the server hands out short-lived credentials instead. */
-  TURN_SECRET: z.string().optional(),
-  TURN_TTL: z.coerce.number().int().min(60).max(7 * 86400).default(86400),
-  CLOUDFLARE_TURN_KEY_ID: z.string().optional(),
-  CLOUDFLARE_TURN_API_TOKEN: z.string().optional(),
-  /** "relay" forces every call through TURN (handy to prove TURN works). */
-  ICE_TRANSPORT_POLICY: z.enum(["all", "relay"]).default("all"),
+  // LiveKit carries the audio and video (see README → "LiveKit").
+  /** Your LiveKit server's WebSocket URL, e.g. wss://huddlr-abc123.livekit.cloud */
+  LIVEKIT_URL: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.string().regex(/^wss?:\/\//, "LIVEKIT_URL should start with wss:// (or ws:// locally)").optional(),
+  ),
+  LIVEKIT_API_KEY: z.string().optional(),
+  LIVEKIT_API_SECRET: z.string().optional(),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
@@ -58,17 +51,11 @@ if (!origins.length && !IS_PRODUCTION) origins.push("http://localhost:5173");
 /** Exact origins (scheme://host[:port]) allowed besides the server's own. */
 export const CLIENT_ORIGINS = origins.map((o) => o.replace(/\/+$/, ""));
 
-export const ICE = {
-  stunUrls: env.STUN_URLS,
-  turnUrls: env.TURN_URLS,
-  turnUsername: env.TURN_USERNAME,
-  turnCredential: env.TURN_CREDENTIAL,
-  turnSecret: env.TURN_SECRET,
-  turnTtl: env.TURN_TTL,
-  cloudflareKeyId: env.CLOUDFLARE_TURN_KEY_ID,
-  cloudflareToken: env.CLOUDFLARE_TURN_API_TOKEN,
-  transportPolicy: env.ICE_TRANSPORT_POLICY,
-};
+/** LiveKit settings, or null when not configured (calls then have no audio or video). */
+export const LIVEKIT =
+  env.LIVEKIT_URL && env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET
+    ? { url: env.LIVEKIT_URL.replace(/\/+$/, ""), apiKey: env.LIVEKIT_API_KEY, apiSecret: env.LIVEKIT_API_SECRET }
+    : null;
 
 function loadJwtSecret(): string {
   const secret = env.JWT_SECRET;
@@ -90,11 +77,12 @@ if (IS_PRODUCTION) {
   for (const origin of CLIENT_ORIGINS) {
     if (!/^https:\/\//.test(origin)) problems.push(`CLIENT_ORIGINS entry "${origin}" should use https://.`);
   }
+  if (!LIVEKIT) problems.push("Set LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET (calls need a LiveKit server).");
+  if (LIVEKIT && !LIVEKIT.url.startsWith("wss://")) problems.push("LIVEKIT_URL should use wss:// in production.");
   if (problems.length) {
     console.error("[config] " + problems.join("\n[config] "));
     process.exit(1);
   }
-  if (!ICE.turnUrls.length && !ICE.cloudflareKeyId) {
-    console.warn("[config] No TURN server configured. Calls between some networks (mobile data, strict NATs) will fail.");
-  }
+} else if (!LIVEKIT) {
+  console.warn("[config] LiveKit isn't configured: meetings work, but without audio or video. Set LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET in server/.env.");
 }

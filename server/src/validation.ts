@@ -56,15 +56,6 @@ export function parseBody<T extends z.ZodType>(schema: T, body: unknown, res: Re
 
 // ---------- Socket payloads ----------
 const socketId = z.string().min(1).max(64);
-/** SDP is a few KB; cap it so nobody can make the server relay megabytes. */
-const sdp = z.object({ type: z.enum(["offer", "answer", "pranswer", "rollback"]), sdp: z.string().max(32_000).optional() });
-const candidate = z.object({
-  candidate: z.string().max(1024).optional(),
-  sdpMid: z.string().max(64).nullish(),
-  sdpMLineIndex: z.number().int().min(0).max(64).nullish(),
-  usernameFragment: z.string().max(256).nullish(),
-});
-
 export const JoinPayload = z.object({
   roomId: MeetingCode,
   name: displayName.catch(""),
@@ -74,8 +65,6 @@ export const JoinPayload = z.object({
 export const StatePayload = z
   .object({ name: displayName, audioEnabled: z.boolean(), videoEnabled: z.boolean() })
   .partial();
-export const SignalPayload = z.object({ to: socketId, sdp });
-export const CandidatePayload = z.object({ to: socketId, candidate });
 export const HandPayload = z.object({ raised: z.boolean() });
 export const ChatPayload = z.object({ text: z.string().max(MAX_MESSAGE_LENGTH * 4) });
 export const PeerPayload = z.object({ peerId: socketId });

@@ -1,11 +1,11 @@
 # Huddlr
 
-Browser-based video conferencing. This is a monorepo with npm workspaces:
+Browser-based video conferencing. Audio and video go through [LiveKit](https://livekit.io) (an SFU media server); accounts, meetings, host controls and chat run on Huddlr's own server. This is a monorepo with npm workspaces:
 
 | Folder    | Stack                                                       |
 | --------- | ----------------------------------------------------------- |
-| `client/` | React 19, TypeScript, Vite, Tailwind CSS v4, React Router   |
-| `server/` | Node.js, Express 5, TypeScript, Socket.IO, Prisma (SQLite in development, PostgreSQL in production), JWT auth, zod, helmet |
+| `client/` | React 19, TypeScript, Vite, Tailwind CSS v4, React Router, livekit-client |
+| `server/` | Node.js, Express 5, TypeScript, Socket.IO, Prisma (SQLite in development, PostgreSQL in production), JWT auth, zod, helmet, livekit-server-sdk |
 | `e2e/`    | End-to-end tests (puppeteer-core driving your installed Chrome) |
 
 ## Requirements
@@ -21,7 +21,7 @@ cp server/.env.example server/.env
 cp client/.env.example client/.env
 ```
 
-On Windows PowerShell, use `Copy-Item` in place of `cp`. Then set `JWT_SECRET` in `server/.env` to a long random value:
+On Windows PowerShell, use `Copy-Item` in place of `cp`. Then add your LiveKit keys to `server/.env` (see [LiveKit](#livekit)) and set `JWT_SECRET` to a long random value:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
@@ -43,11 +43,8 @@ All server settings are validated at startup (`server/src/config.ts`); a bad val
 | `CLIENT_ORIGINS` | `http://localhost:5173` in development | Comma-separated web origins allowed to call the API and open sockets (CORS). Not needed when the server serves the client. Must be `https://` in production. `CLIENT_URL` (one origin) still works. |
 | `SERVE_CLIENT` | unset | Folder of the built client (`client/dist`) to serve from this server: app and API on one origin. The Docker image sets it. |
 | `TRUST_PROXY` | `1` in production | Proxies in front of the server, so rate limits see real client IPs. Use `2` when the API is proxied through Vercel or Netlify. |
-| `STUN_URLS` | Google's public STUN | Comma-separated STUN URLs. |
-| `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN` | unset | TURN option 1: Cloudflare. See [TURN servers](#turn-servers). |
-| `TURN_URLS` + `TURN_SECRET` (+ `TURN_TTL`) | unset | TURN option 2: your own coturn, with short-lived credentials. |
-| `TURN_URLS` + `TURN_USERNAME` + `TURN_CREDENTIAL` | unset | TURN option 3: fixed credentials from a provider. |
-| `ICE_TRANSPORT_POLICY` | `all` | `relay` forces every call through TURN. Use it to prove TURN works. |
+| `LIVEKIT_URL` | none | Your LiveKit server's WebSocket URL, e.g. `wss://huddlr-abc123.livekit.cloud`. Required in production (and must be `wss://`). See [LiveKit](#livekit). |
+| `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | none | The LiveKit project's API key pair. The server signs join tokens with them; they never reach the browser. Without all three, development still runs meetings, but with no audio or video. |
 
 **client/.env** (build-time; all optional)
 
@@ -70,7 +67,7 @@ This starts both apps with `concurrently`:
 - Client: http://localhost:5173
 - Server: http://localhost:4000 (health check at `/health`)
 
-Open the client and check the browser console. You should see `connected <socket id>`, and the header shows a green "Connected" dot. The server logs `[socket] connected <id>`.
+Open the client and check the browser console. You should see `connected <socket id>`, and the header shows a green "Connected" dot. The server logs `media: LiveKit at wss://...` at startup and `[socket] connected <id>` for each browser.
 
 ## Routes
 
@@ -109,11 +106,11 @@ The person who created a meeting is its **host** whenever they're in it. Everyth
 
 If the host leaves, the person who has been in the meeting longest becomes host and is told so (they may be a guest). When the creator comes back, they take the host role back. If nobody is hosting, people can still join, and anyone in the waiting room waits until the host arrives. Lock and waiting-room settings and the chat history are saved in the database, so they survive everyone leaving and coming back.
 
-Mute, like everything in a peer-to-peer call, relies on the participant's own app: the server tells them to mute and shows them muted to everyone, but it can't stop a modified client from sending audio. Remove and End do cut people off, because the server stops relaying their signaling.
+Mute relies on the participant's own app: the server tells them to mute and shows them muted to everyone, but it can't stop a modified client from sending audio. Remove and End do cut people off: the server also removes them from the LiveKit room (or closes the room), so their media stops at once, and they get no new LiveKit token.
 
 If the camera or mic can't start, the lobby explains why (access blocked, nothing plugged in, or in use by another app) and offers **Try again**. Plugging a device in is picked up automatically, and if the device in use is unplugged mid-call the app falls back to another one.
 
-> Browsers only allow camera access on `https://` or `localhost`, so calling another device on your network needs HTTPS. Only a STUN server (`stun.l.google.com:19302`) is configured, so calls across strict NATs or firewalls may fail until a TURN server is added. Speaker selection needs `setSinkId` (Chrome and Edge; recent Firefox). Elsewhere sound plays through the system default.
+> Browsers only allow camera access on `https://` or `localhost`, so calling another device on your network needs HTTPS. Speaker selection needs `setSinkId` (Chrome and Edge; recent Firefox). Elsewhere sound plays through the system default.
 
 ## How it works
 
@@ -121,13 +118,14 @@ If the camera or mic can't start, the lobby explains why (access blocked, nothin
 | ---- | ---- |
 | `client/src/hooks/useLocalMedia.ts` | Owns the camera and mic from the lobby into the meeting: device selection (saved in localStorage), mute and camera-off, error classification, recovery when devices are unplugged or plugged in. |
 | `client/src/hooks/useMediaDevices.ts` | Lists cameras, mics and speakers and refreshes on `devicechange`. |
-| `client/src/hooks/useWebRTC.ts` | One `RTCPeerConnection` per remote peer (ready for a mesh). Each connection always has three transceivers in a fixed order: audio, camera and screen. Switching devices, turning the camera on and off, and starting or stopping a screen share are all a `replaceTrack` with no renegotiation. |
+| `client/src/hooks/useCall.ts` | The call: joins the meeting on our server, then connects to the LiveKit room with the token it gets back. Publishes the mic, camera and screen tracks from `useLocalMedia` / `useScreenShare` (switching devices is a `replaceTrack`, with no renegotiation), turns remote participants' tracks into streams for the tiles, tracks connection state and quality, and handles reconnects. |
+| `server/src/livekit.ts` | Signs LiveKit join tokens, and removes people from (or closes) LiveKit rooms when they leave, are removed or the meeting ends. |
 | `client/src/hooks/useScreenShare.ts` | `getDisplayMedia`, claiming the presenter slot from the server first, and handling the browser's own stop button. |
 | `client/src/hooks/useChat.ts` | Chat history and new messages, plus the unread count. |
 | `client/src/hooks/useActiveSpeaker.ts` | Samples every audio track (`client/src/lib/audioLevel.ts`) and picks the active speaker, with hold and release times so it doesn't flicker. |
 | `client/src/pages/Meeting.tsx` | The meeting screen: grid or spotlight layout, controls, and the Chat and People panels. |
 | `client/src/components/MicLevelMeter.tsx` | Mic level from a Web Audio `AnalyserNode`. |
-| `server/src/signaling.ts` | Socket.IO signaling, meeting state and host controls. Client types are mirrored in `client/src/lib/signaling.ts`; keep them in sync. |
+| `server/src/signaling.ts` | Socket.IO: meeting membership, presence, host controls, chat and the LiveKit tokens. Client types are mirrored in `client/src/lib/signaling.ts`; keep them in sync. |
 | `server/src/auth.ts` | Register, login, logout and `/me`; password hashing; the session cookie; reading the user from a cookie (also used to identify sockets). |
 | `server/src/meetings.ts` | Creating meetings and looking them up by code. |
 | `server/prisma/schema.prisma` | Database models: `User`, `Meeting`, `ChatMessage`. Change it, then run `npm run db:migrate -w server -- --name <change>`. |
@@ -152,10 +150,9 @@ Signaling events:
 
 | Event           | Direction       | Purpose                                                          |
 | --------------- | --------------- | ---------------------------------------------------------------- |
-| `join-room`     | client → server | Join with your name and mic/camera state. The ack is `joined` (peers, presenter, host, settings, and the ICE servers to use, TURN credentials included), `waiting`, or `rejected` with `not-found`, `ended`, `locked`, `removed`, `room-full` or `invalid-room`. |
-| `user-joined`   | server → client | Someone joined (name, mic/camera state). They will send you an offer. |
-| `offer` / `answer` | relayed      | SDP exchange. The newcomer offers to each existing peer.         |
-| `ice-candidate` | relayed         | ICE candidates, trickled as they are found.                      |
+| `join-room`     | client → server | Join with your name and mic/camera state. The ack is `joined` (peers, presenter, host, settings, and `media`: the LiveKit URL and a join token), `waiting`, or `rejected` with `not-found`, `ended`, `locked`, `removed`, `room-full` or `invalid-room`. |
+| `user-joined`   | server → client | Someone joined (name, mic/camera state). Their media arrives through LiveKit. |
+| `media-token`   | client → server | A fresh LiveKit token, for getting back into the LiveKit room after it gave up reconnecting. Only for people in the meeting; others get `null`. |
 | `update-state`  | client → server | Your name or mic/camera state changed.                           |
 | `peer-updated`  | server → client | A peer's name, mic/camera state or raised hand changed.          |
 | `start-share`   | client → server | Ask to present. The ack says yes, or who is already presenting.  |
@@ -179,11 +176,13 @@ Every host event acks `{ ok: true }` or `{ ok: false, error }`, where `error` is
 | `leave-room`    | client → server | Leave without disconnecting the socket.                          |
 | `user-left`     | server → client | A peer left or disconnected; drop their connection.              |
 
-The server only relays messages between sockets in the same meeting, and only to people let in (not the waiting room). It identifies each socket from its socket token or session cookie when it connects; without one it's a guest. Connections from other sites are refused. Presenter, raised hands and who's waiting live in memory and are forgotten when a meeting empties; leaving also releases the presenter slot and lowers your hand. The room size limit is `MAX_PEERS_PER_ROOM` in `server/src/signaling.ts`.
+The server only relays messages between sockets in the same meeting, and only to people let in (not the waiting room). LiveKit tokens work the same way: only people let in get one. It identifies each socket from its socket token or session cookie when it connects; without one it's a guest. Connections from other sites are refused. Presenter, raised hands and who's waiting live in memory and are forgotten when a meeting empties; leaving also releases the presenter slot and lowers your hand. The room size limit is `MAX_PEERS_PER_ROOM` in `server/src/signaling.ts`.
 
 ## Testing
 
-The end-to-end test first checks the server directly: sign-up, login, logout and sessions; who may create meetings; and every host rule over raw Socket.IO. That includes a guest trying each host action (all refused, with nothing changed), host transfer, lock, waiting room, remove, saved chat and ending a meeting. Then it opens Chrome tabs with fake cameras and mics, with the host signed in and guests in a private window. It checks signing up and creating a meeting, the host controls in the UI, logging out and in, and the lobby (preview, mic meter, device pickers, remembered name), joining with your choices, switching devices mid-call without renegotiating, mute and camera toggles, unplugging and plugging devices, the full-room limit, leaving and rejoining, screen sharing (spotlight, one presenter at a time, the browser's stop button), chat (unread badge, links, auto-scroll), raised hands and their order, the People list, the active-speaker highlight, and the permission-denied, device-in-use and no-camera error states. Reliability checks: the connection-quality indicator, a simulated connection failure ("Reconnecting…" on the tile, an ICE restart, recovery on the same connection), a dropped server connection (automatic rejoin and a rebuilt call), and closing a tab.
+The end-to-end test first checks the server directly: sign-up, login, logout and sessions; who may create meetings; and every host rule over raw Socket.IO. That includes a guest trying each host action (all refused, with nothing changed), host transfer, lock, waiting room, remove, saved chat and ending a meeting. Then it opens Chrome tabs with fake cameras and mics, with the host signed in and guests in a private window. It checks signing up and creating a meeting, the host controls in the UI, logging out and in, and the lobby (preview, mic meter, device pickers, remembered name), the LiveKit tokens (claims, permissions, lifetime, none for the waiting room or after leaving), joining with your choices and receiving each other's audio and video through LiveKit, switching devices mid-call without renegotiating, mute and camera toggles, unplugging and plugging devices, the full-room limit, leaving and rejoining, screen sharing (spotlight, one presenter at a time, the browser's stop button), chat (unread badge, links, auto-scroll), raised hands and their order, the People list, the active-speaker highlight, and the permission-denied, device-in-use and no-camera error states. Reliability checks: the connection-quality indicator, a simulated LiveKit connection drop ("Reconnecting…" on the tile, then recovery), a connection that LiveKit gives up on, rejoined relay-only through TURN (a strict network), a dropped server connection (automatic rejoin and a rebuilt call), and closing a tab.
+
+The test needs the LiveKit variables in `server/.env`, and media goes through LiveKit Cloud, so it also needs a reasonably steady internet connection: on a very unstable one, checks that wait for media can time out.
 
 To test a production build locally, build with a PostgreSQL `DATABASE_URL`, start `node server/dist/index.js` with `NODE_ENV=production`, `SERVE_CLIENT=../client/dist` and a `JWT_SECRET`, then run `E2E_BASE_URL=http://localhost:4000 npm run test:e2e`. The production rate limit allows about one run per 10 minutes. (`npx prisma dev` in `server/` gives you a local PostgreSQL.)
 
@@ -223,72 +222,40 @@ The root `package.json` overrides `ws` to `^8.23.1` to pick up a security fix th
 
 ## Reliability
 
-- **ICE servers from the server.** Joining a meeting returns STUN plus TURN servers with short-lived credentials (`server/src/ice.ts`), so TURN secrets never ship in the client bundle.
-- **Connection failures.** Each tile tracks its connection. A connection that drops to "disconnected" gets 2.5 seconds to recover on its own; after that, or straight away on "failed", the side that made the original offer restarts ICE (`restartIce()` and an `iceRestart` offer) on the same connection, with back-off, up to 5 times. Meanwhile the tile shows "Reconnecting…", then "Connection lost" if it gives up.
-- **Server connection drops.** Calls keep going peer to peer while a "Lost touch with the server" notice shows. When Socket.IO reconnects, the client rejoins the meeting and rebuilds its peer connections.
-- **Connection quality.** Every 2 seconds `getStats()` gives each participant's round-trip time and recent packet loss. The tile shows good, fair or poor bars, with the numbers and whether TURN is relaying in the tooltip. Good is under 2% loss and 250 ms; fair is under 8% and 500 ms.
-- **Closing the tab.** `pagehide`/`beforeunload` leave the meeting and close connections, so others see you go at once. Returning to a page from the back/forward cache reloads it.
+- **Media through LiveKit.** LiveKit finds a route for each person: UDP where it can, then TCP, then its TURN servers over TLS on port 443, which gets through firewalls that only allow HTTPS. So calls work across mobile data, corporate and hotel networks with no TURN server of our own.
+- **LiveKit connection drops.** LiveKit reconnects by itself (first resuming the connection, then a full reconnect). Meanwhile the tiles show "Reconnecting…". If it gives up, the client asks our server for a fresh token (`media-token`) and joins again, with back-off, up to 3 times; then the tiles show "Connection lost".
+- **Server connection drops.** The call keeps going through LiveKit while a "Lost touch with the server" notice shows. When Socket.IO reconnects, the client rejoins the meeting and reconnects its media.
+- **Connection quality.** Every 2 seconds the stats of what we receive from each participant give the round-trip time to LiveKit and recent packet loss. The tile shows good, fair or poor bars, with the numbers and whether TURN is relaying in the tooltip. Good is under 2% loss and 250 ms; fair is under 8% and 500 ms.
+- **Closing the tab.** `pagehide`/`beforeunload` leave the meeting and disconnect from LiveKit, so others see you go at once. Returning to a page from the back/forward cache reloads it.
 
 ## Production
 
 What production mode (`NODE_ENV=production`) changes or requires:
 
 - PostgreSQL. The server refuses to start with SQLite. Prisma picks `prisma/postgres/schema.prisma` and its migrations whenever `DATABASE_URL` is a `postgresql://` URL (`server/prisma.config.ts`). After changing `prisma/schema.prisma`, run `npm run db:sync-schema -w server` to copy the models across. Then create migrations for both databases: `npm run db:migrate -w server` for SQLite, and the same command with a PostgreSQL `DATABASE_URL` for Postgres.
-- A real `JWT_SECRET`, and `https://` client origins.
+- A real `JWT_SECRET`, `https://` client origins, and the three LiveKit variables with a `wss://` URL.
 - Secure, httpOnly, SameSite=Lax session cookies.
-- helmet security headers, with a strict Content-Security-Policy when serving the client; a camera/mic-only Permissions-Policy; tighter rate limits; a request size cap; and a `/health` check that also pings the database.
+- helmet security headers, with a strict Content-Security-Policy when serving the client (it allows connections to your LiveKit server); a camera/mic-only Permissions-Policy; tighter rate limits; a request size cap; and a `/health` check that also pings the database.
 - The server stops gracefully on SIGTERM.
 
 Browsers only allow the camera and mic on HTTPS (or localhost), so the deployed site must be HTTPS. Render, Railway, Vercel and Netlify all provide HTTPS.
 
-### TURN servers
+## LiveKit
 
-STUN is enough when at least one side has a simple home router. Mobile data, corporate and hotel networks usually need a TURN server to relay the media; without one, those calls connect to the server but never get video. Configure one of these. The server warns at startup if none is set.
+Huddlr uses LiveKit for audio and video. LiveKit Cloud's free tier is enough to start.
 
-**Option 1: Cloudflare Realtime TURN (hosted).** In the Cloudflare dashboard, open Realtime → TURN Server and create a TURN key. Set `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN`. The server requests short-lived credentials from Cloudflare and caches them.
+1. Sign up at [cloud.livekit.io](https://cloud.livekit.io) and create a project.
+2. Open **Settings → API Keys** and click **Create key**. Copy the **WebSocket URL**, **API Key** and **API Secret** (the secret may not be shown again).
+3. Put them in `server/.env` as `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`, and in your host's environment variables when you deploy. Restart the server; it logs `media: LiveKit at wss://...`.
 
-**Option 2: Metered, Twilio, ExpressTURN or another hosted provider.** Copy the provider's TURN URLs and credentials into `TURN_URLS` (comma-separated), `TURN_USERNAME` and `TURN_CREDENTIAL`. Include a `turns:...:443?transport=tcp` URL if they offer one: it gets through firewalls that only allow HTTPS.
+You can also run LiveKit yourself (`livekit-server --dev` locally uses `ws://localhost:7880` with key `devkey` and secret `secret`). A self-hosted LiveKit needs its TURN/TLS settings configured to get through strict networks; LiveKit Cloud handles that for you.
 
-**Option 3: your own coturn.** Use a small VM with a public IP, such as a $5 VPS. Install coturn (`apt install coturn`), and point a DNS name at the VM, for example `turn.example.com`. Get a TLS certificate for that name (for example with certbot). Then use this `/etc/turnserver.conf`:
+How access works:
+- People get a LiveKit token only from our server, and only once they're in the meeting (not in the waiting room). The LiveKit room name is the meeting code, and their LiveKit identity is their socket id, so tiles match the server's participant list.
+- Tokens let you join that one room and publish and subscribe to audio and video. They can't send data messages or change your own metadata, and they expire after 10 minutes (that only limits joining; a connected call carries on).
+- Leaving, being removed or the meeting ending also removes people from the LiveKit room on the server side.
 
-```ini
-listening-port=3478
-tls-listening-port=5349
-realm=turn.example.com
-external-ip=<the VM's public IP>
-use-auth-secret
-static-auth-secret=<a long random string; the same value goes in TURN_SECRET>
-cert=/etc/letsencrypt/live/turn.example.com/fullchain.pem
-pkey=/etc/letsencrypt/live/turn.example.com/privkey.pem
-min-port=49152
-max-port=65535
-fingerprint
-no-cli
-no-multicast-peers
-# Don't let the relay reach private networks
-denied-peer-ip=10.0.0.0-10.255.255.255
-denied-peer-ip=172.16.0.0-172.31.255.255
-denied-peer-ip=192.168.0.0-192.168.255.255
-denied-peer-ip=127.0.0.0-127.255.255.255
-```
-
-Open these firewall ports:
-- 3478 (UDP and TCP)
-- 5349 (TCP)
-- 49152–65535 (UDP)
-
-Then set these on the server:
-- `TURN_URLS=turn:turn.example.com:3478?transport=udp,turn:turn.example.com:3478?transport=tcp,turns:turn.example.com:5349?transport=tcp`
-- `TURN_SECRET` to the same secret as `static-auth-secret`.
-
-Each person gets credentials that expire after `TURN_TTL` seconds (default one day), using coturn's REST-API scheme. No passwords are stored anywhere.
-
-**Check that TURN works:**
-1. Set `ICE_TRANSPORT_POLICY=relay` and redeploy. Every call must now go through TURN.
-2. Join a call from two devices. Hovering the signal bars on a tile should say "via TURN relay".
-3. Set the policy back to `all` afterwards.
-
-You can also test a TURN server on its own with the WebRTC samples "Trickle ICE" page.
+**Check that relaying works** (what a strict network needs): in the browser console run `localStorage.setItem("huddlr:forceRelay", "1")`, then rejoin the meeting. All media now goes through LiveKit's TURN servers, and hovering the signal bars on a tile should say "via TURN relay". Run `localStorage.removeItem("huddlr:forceRelay")` afterwards.
 
 ## Deploy
 
@@ -303,7 +270,7 @@ One Docker service serves the app, the API and Socket.IO from a single HTTPS ori
    - the `huddlr-db` database.
 
    `DATABASE_URL` is wired up for you, and `JWT_SECRET` is generated.
-2. When asked for the unsynced variables, fill in one TURN option (see above) and leave the rest blank.
+2. When asked for the unsynced variables, fill in `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (see [LiveKit](#livekit)) and leave `CLIENT_ORIGINS` blank.
 3. Wait for the deploy. It runs `prisma migrate deploy`, then starts the server. Open `https://<service>.onrender.com` and check `/health`.
 
 On Render's free plan, the service sleeps after a period with no traffic, and the first visit then takes about a minute. The free database also expires after a time limit. Check Render's current plan limits, and use a paid plan for anything real.
@@ -314,14 +281,14 @@ On Render's free plan, the service sleeps after a period with no traffic, and th
 3. On the service, set:
    - `DATABASE_URL=${{Postgres.DATABASE_URL}}`
    - `JWT_SECRET` to a random string of 32 or more characters
-   - your TURN variables
+   - `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`
 4. Under Networking, generate a domain. Railway sets `PORT` for you.
 
 **Any Docker host:**
 
 ```bash
 docker build -t huddlr .
-docker run -p 4000:4000 -e DATABASE_URL=postgresql://... -e JWT_SECRET=... huddlr
+docker run -p 4000:4000 -e DATABASE_URL=postgresql://... -e JWT_SECRET=... -e LIVEKIT_URL=wss://... -e LIVEKIT_API_KEY=... -e LIVEKIT_API_SECRET=... huddlr
 ```
 
 Put it behind an HTTPS reverse proxy.
@@ -352,5 +319,5 @@ The API is proxied through the client's domain, so the session cookie is first-p
 2. On a phone with Wi-Fi off (mobile data), open the invite link and join.
 3. Both should see and hear each other within a few seconds. The signal bars' tooltip shows the round-trip time, the packet loss, and whether TURN is relaying.
 
-If the phone shows "Reconnecting…" or "Connecting…" forever, TURN isn't working. Check the server's startup log line `ICE: ...`, and try the `ICE_TRANSPORT_POLICY=relay` check above.
+If there's no audio or video, check the server's startup log for `media: LiveKit at wss://...`, look for a red "Couldn't connect audio and video" message in the meeting, and make sure the three LiveKit values match your LiveKit project.
 

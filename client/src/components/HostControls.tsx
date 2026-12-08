@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { HostActions } from "../hooks/useWebRTC";
+import type { HostActions } from "../hooks/useCall";
 import type { HostResult, RoomSettings, WaitingPerson } from "../lib/signaling";
 
 const ERRORS: Record<Exclude<HostResult, { ok: true }>["error"], string> = {

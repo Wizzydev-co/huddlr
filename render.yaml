@@ -1,6 +1,6 @@
 # Render Blueprint: one web service (server + built client, from the Dockerfile) and a PostgreSQL
 # database. In the Render dashboard: New → Blueprint → pick this repository.
-# TURN credentials are left for you to fill in (sync: false); see README → "TURN servers".
+# The LiveKit values are left for you to fill in (sync: false); see README → "LiveKit".
 services:
   - type: web
     name: huddlr
@@ -19,18 +19,12 @@ services:
       # host the client elsewhere (Vercel/Netlify), list its origin here, comma-separated.
       - key: CLIENT_ORIGINS
         sync: false
-      # Pick one TURN option (README → "TURN servers"):
-      - key: CLOUDFLARE_TURN_KEY_ID
+      # LiveKit carries the audio and video: values from your LiveKit Cloud project (Settings → API Keys).
+      - key: LIVEKIT_URL
         sync: false
-      - key: CLOUDFLARE_TURN_API_TOKEN
+      - key: LIVEKIT_API_KEY
         sync: false
-      - key: TURN_URLS
-        sync: false
-      - key: TURN_USERNAME
-        sync: false
-      - key: TURN_CREDENTIAL
-        sync: false
-      - key: TURN_SECRET
+      - key: LIVEKIT_API_SECRET
         sync: false
 
 databases:

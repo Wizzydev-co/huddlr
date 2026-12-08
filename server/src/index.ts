@@ -6,9 +6,9 @@ import express, { type ErrorRequestHandler } from "express";
 import helmet from "helmet";
 import { Server } from "socket.io";
 import { authRouter, loadUser } from "./auth.js";
-import { CLIENT_ORIGINS, IS_POSTGRES, IS_PRODUCTION, PORT, SERVE_CLIENT, TRUST_PROXY } from "./config.js";
+import { CLIENT_ORIGINS, IS_POSTGRES, IS_PRODUCTION, LIVEKIT, PORT, SERVE_CLIENT, TRUST_PROXY } from "./config.js";
 import { prisma } from "./db.js";
-import { describeIce } from "./ice.js";
+import { describeMedia } from "./livekit.js";
 import { meetingsRouter } from "./meetings.js";
 import { registerSignaling } from "./signaling.js";
 
@@ -33,6 +33,12 @@ if (clientDir && !existsSync(path.join(clientDir, "index.html"))) {
 }
 
 const socketOrigins = CLIENT_ORIGINS.map((o) => o.replace(/^http/, "ws"));
+// The browser talks to LiveKit directly: its WebSocket, plus HTTPS for LiveKit Cloud's region lookup.
+const liveKitOrigins = LIVEKIT
+  ? [new URL(LIVEKIT.url).origin, new URL(LIVEKIT.url.replace(/^ws/, "http")).origin].concat(
+      /\.livekit\.cloud$/.test(new URL(LIVEKIT.url).hostname) ? ["wss://*.livekit.cloud", "https://*.livekit.cloud"] : [],
+    )
+  : [];
 app.use(
   helmet({
     // Only matters when this server also serves the web app.
@@ -46,7 +52,7 @@ app.use(
             "style-src": ["'self'", "'unsafe-inline'"],
             "img-src": ["'self'", "data:", "blob:"],
             "media-src": ["'self'", "data:", "blob:", "mediastream:"],
-            "connect-src": ["'self'", ...CLIENT_ORIGINS, ...socketOrigins],
+            "connect-src": ["'self'", ...CLIENT_ORIGINS, ...socketOrigins, ...liveKitOrigins],
             "font-src": ["'self'", "data:"],
             "object-src": ["'none'"],
             "frame-ancestors": ["'none'"],
@@ -137,7 +143,7 @@ server.listen(PORT, () => {
     `[server] listening on port ${PORT} (${IS_PRODUCTION ? "production" : "development"}, ${IS_POSTGRES ? "PostgreSQL" : "SQLite"}, ` +
       `origins: ${CLIENT_ORIGINS.join(", ") || "same-origin only"}${clientDir ? ", serving the web client" : ""})`,
   );
-  console.log(`[server] ICE: ${describeIce()}`);
+  console.log(`[server] media: ${describeMedia()}`);
 });
 
 // Hosts send SIGTERM before replacing the server: stop taking connections, then exit.

@@ -39,14 +39,14 @@ export interface ChatMessage {
 
 export type JoinError = "room-full" | "invalid-room" | "not-found" | "ended" | "locked" | "removed";
 
-/** ICE servers (STUN, plus TURN with short-lived credentials) the server hands out when you join. */
-export interface IceConfig {
-  iceServers: RTCIceServer[];
-  iceTransportPolicy: RTCIceTransportPolicy;
+/** Where to connect audio and video (a LiveKit server) and the token that lets you in. */
+export interface MediaAccess {
+  url: string;
+  token: string;
 }
 
 export type JoinResult =
-  | { status: "joined"; peers: PeerInfo[]; sharerId: string | null; hostId: string | null; settings: RoomSettings; ice: IceConfig }
+  | { status: "joined"; peers: PeerInfo[]; sharerId: string | null; hostId: string | null; settings: RoomSettings; media: MediaAccess | null }
   /** The waiting room is on: wait for "admitted" (then join again) or "denied". */
   | { status: "waiting" }
   | { status: "rejected"; error: JoinError };
@@ -62,9 +62,8 @@ export interface ClientToServerEvents {
   /** Leave the meeting, or stop waiting to be let in. */
   "leave-room": () => void;
   "update-state": (payload: Partial<PeerState>) => void;
-  offer: (payload: { to: string; sdp: RTCSessionDescriptionInit }) => void;
-  answer: (payload: { to: string; sdp: RTCSessionDescriptionInit }) => void;
-  "ice-candidate": (payload: { to: string; candidate: RTCIceCandidateInit }) => void;
+  /** A fresh LiveKit token, e.g. after the media connection dropped for good. */
+  "media-token": (ack: (media: MediaAccess | null) => void) => void;
   "start-share": (ack: (result: ShareResult) => void) => void;
   "stop-share": () => void;
   "set-hand": (payload: { raised: boolean }, ack: (handRaisedAt: number | null) => void) => void;
@@ -84,9 +83,6 @@ export interface ServerToClientEvents {
   "user-joined": (payload: PeerInfo) => void;
   "peer-updated": (payload: { id: string } & Partial<Omit<PeerInfo, "id">>) => void;
   "user-left": (payload: { socketId: string }) => void;
-  offer: (payload: { from: string; sdp: RTCSessionDescriptionInit }) => void;
-  answer: (payload: { from: string; sdp: RTCSessionDescriptionInit }) => void;
-  "ice-candidate": (payload: { from: string; candidate: RTCIceCandidateInit }) => void;
   "share-changed": (payload: { sharerId: string | null }) => void;
   "chat-message": (message: ChatMessage) => void;
   "host-changed": (payload: { hostId: string | null }) => void;

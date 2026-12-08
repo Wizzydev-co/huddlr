@@ -1,6 +1,6 @@
 # Huddlr: one image that runs the API + Socket.IO server and serves the built web client.
 # Build:  docker build -t huddlr .
-# Run:    docker run -p 4000:4000 -e DATABASE_URL=postgresql://... -e JWT_SECRET=... huddlr
+# Run:    docker run -p 4000:4000 -e DATABASE_URL=postgresql://... -e JWT_SECRET=... -e LIVEKIT_URL=wss://... -e LIVEKIT_API_KEY=... -e LIVEKIT_API_SECRET=... huddlr
 
 # ---------- Build ----------
 FROM node:24-slim AS build

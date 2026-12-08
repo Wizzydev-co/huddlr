@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import type { ConnectionQuality, PeerConnectionState } from "../hooks/useWebRTC";
+import type { ConnectionQuality, PeerConnectionState } from "../hooks/useCall";
 import { HandIcon, MicOffIcon } from "./Icons";
 
 interface VideoTileProps {
@@ -42,7 +42,7 @@ function QualityBars({ quality }: { quality: ConnectionQuality }) {
     QUALITY_LABEL[quality.level],
     quality.rttMs !== null ? `${quality.rttMs} ms round trip` : null,
     `${quality.lossPercent}% packet loss`,
-    quality.relayed ? "via TURN relay" : "direct",
+    quality.relayed ? "via TURN relay" : "direct to the media server",
   ]
     .filter(Boolean)
     .join(" · ");

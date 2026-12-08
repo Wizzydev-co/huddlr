@@ -1,32 +1,17 @@
 import type { Server, Socket } from "socket.io";
 import { userFromCookieHeader, userFromSocketToken, type AuthUser } from "./auth.js";
 import { prisma } from "./db.js";
-import { iceConfigFor, type IceConfig } from "./ice.js";
+import { endMedia, mediaAccess, removeFromMedia, type MediaAccess } from "./livekit.js";
 import {
-  CandidatePayload,
   ChatPayload,
   HandPayload,
   JoinPayload,
   LockPayload,
   MAX_MESSAGE_LENGTH,
   PeerPayload,
-  SignalPayload,
   StatePayload,
   WaitingRoomPayload,
 } from "./validation.js";
-
-/** Minimal shapes of the WebRTC payloads the server relays (it never inspects them). */
-export interface SessionDescription {
-  type: "offer" | "answer" | "pranswer" | "rollback";
-  sdp?: string;
-}
-
-export interface IceCandidate {
-  candidate?: string;
-  sdpMid?: string | null;
-  sdpMLineIndex?: number | null;
-  usernameFragment?: string | null;
-}
 
 /** What a client tells the others about itself. */
 export interface PeerState {
@@ -67,12 +52,6 @@ export interface ChatMessage {
 
 export type JoinError = "room-full" | "invalid-room" | "not-found" | "ended" | "locked" | "removed";
 
-export interface IceServer {
-  urls: string | string[];
-  username?: string;
-  credential?: string;
-}
-
 export type JoinResult =
   | {
       status: "joined";
@@ -80,8 +59,8 @@ export type JoinResult =
       sharerId: string | null;
       hostId: string | null;
       settings: RoomSettings;
-      /** STUN/TURN servers (with short-lived credentials) for this participant's connections. */
-      ice: { iceServers: IceServer[]; iceTransportPolicy: "all" | "relay" };
+      /** Where and how to connect audio and video (LiveKit), or null when the server has no LiveKit. */
+      media: MediaAccess | null;
     }
   /** The waiting room is on: wait for "admitted" (then join again) or "denied". */
   | { status: "waiting" }
@@ -98,9 +77,8 @@ export interface ClientToServerEvents {
   /** Leave the meeting, or stop waiting to be let in. */
   "leave-room": () => void;
   "update-state": (payload: Partial<PeerState>) => void;
-  offer: (payload: { to: string; sdp: SessionDescription }) => void;
-  answer: (payload: { to: string; sdp: SessionDescription }) => void;
-  "ice-candidate": (payload: { to: string; candidate: IceCandidate }) => void;
+  /** A fresh LiveKit token, e.g. after the media connection dropped for good. Members only. */
+  "media-token": (ack: (media: MediaAccess | null) => void) => void;
   "start-share": (ack: (result: ShareResult) => void) => void;
   "stop-share": () => void;
   "set-hand": (payload: { raised: boolean }, ack: (handRaisedAt: number | null) => void) => void;
@@ -120,9 +98,6 @@ export interface ServerToClientEvents {
   "user-joined": (payload: PeerInfo) => void;
   "peer-updated": (payload: { id: string } & Partial<Omit<PeerInfo, "id">>) => void;
   "user-left": (payload: { socketId: string }) => void;
-  offer: (payload: { from: string; sdp: SessionDescription }) => void;
-  answer: (payload: { from: string; sdp: SessionDescription }) => void;
-  "ice-candidate": (payload: { from: string; candidate: IceCandidate }) => void;
   "share-changed": (payload: { sharerId: string | null }) => void;
   "chat-message": (message: ChatMessage) => void;
   "host-changed": (payload: { hostId: string | null }) => void;
@@ -168,7 +143,7 @@ interface Room {
   ended: boolean;
 }
 
-/** 1-to-1 calls for now. Raise this when the client moves to a mesh or SFU. */
+/** 1-to-1 calls for now. LiveKit can carry bigger meetings; the layout is built for two. */
 export const MAX_PEERS_PER_ROOM = 2;
 
 const CHAT_HISTORY = 200;
@@ -275,6 +250,7 @@ export function registerSignaling(io: AppServer) {
     const room = rooms.get(code);
     if (!room) return;
     room.members = room.members.filter((id) => id !== socket.id);
+    removeFromMedia(code, socket.id);
     stopSharing(room, socket.id);
     io.to(code).emit("user-left", { socketId: socket.id });
     // The host left: the longest-standing participant takes over.
@@ -319,7 +295,7 @@ export function registerSignaling(io: AppServer) {
         audioEnabled: parsed.data.audioEnabled,
         videoEnabled: parsed.data.videoEnabled,
       };
-      const iceFor = () => iceConfigFor(user?.id ?? socket.id);
+      const mediaFor = () => mediaAccess(code, socket.id, state.name);
 
       // Already in this meeting: just refresh our state.
       if (socket.data.roomCode === code) {
@@ -331,16 +307,17 @@ export function registerSignaling(io: AppServer) {
           sharerId: room.sharerId,
           hostId: room.hostId,
           settings: room.settings,
-          ice: await iceFor(),
+          media: await mediaFor(),
         });
       }
       if (socket.data.roomCode) leaveRoom(socket);
 
       let loaded: Awaited<ReturnType<typeof loadRoom>>;
-      let ice: IceConfig;
+      let media: MediaAccess | null;
       try {
         // Everything async happens here, so the checks below run without interruption.
-        [loaded, ice] = await Promise.all([loadRoom(code), iceFor()]);
+        // (The token is only handed over if they're let in.)
+        [loaded, media] = await Promise.all([loadRoom(code), mediaFor()]);
       } catch (err) {
         console.error(`[room ${code}] failed to load`, err);
         return reject("not-found");
@@ -401,7 +378,7 @@ export function registerSignaling(io: AppServer) {
       // The meeting's owner always gets the host role back when they arrive.
       if (isOwner) setHost(room, socket.id);
       console.log(`[room ${code}] ${socket.id} joined as "${state.name}" (${room.members.length} in room)`);
-      ack({ status: "joined", peers, sharerId: room.sharerId, hostId: room.hostId, settings: room.settings, ice });
+      ack({ status: "joined", peers, sharerId: room.sharerId, hostId: room.hostId, settings: room.settings, media });
       if (room.hostId === socket.id) sendWaitingList(room);
     });
 
@@ -417,20 +394,11 @@ export function registerSignaling(io: AppServer) {
       socket.to(room.code).emit("peer-updated", { id: socket.id, ...changes });
     });
 
-    // ---------- WebRTC signaling (only between sockets in the same meeting) ----------
-    socket.on("offer", (payload) => {
-      const parsed = SignalPayload.safeParse(payload);
-      if (parsed.success && isRoommate(parsed.data.to)) io.to(parsed.data.to).emit("offer", { from: socket.id, sdp: parsed.data.sdp });
-    });
-    socket.on("answer", (payload) => {
-      const parsed = SignalPayload.safeParse(payload);
-      if (parsed.success && isRoommate(parsed.data.to)) io.to(parsed.data.to).emit("answer", { from: socket.id, sdp: parsed.data.sdp });
-    });
-    socket.on("ice-candidate", (payload) => {
-      const parsed = CandidatePayload.safeParse(payload);
-      if (parsed.success && isRoommate(parsed.data.to)) {
-        io.to(parsed.data.to).emit("ice-candidate", { from: socket.id, candidate: parsed.data.candidate });
-      }
+    socket.on("media-token", async (ack) => {
+      if (typeof ack !== "function") return;
+      const room = currentRoom();
+      if (!room || !room.members.includes(socket.id)) return ack(null);
+      ack(await mediaAccess(room.code, socket.id, socket.data.state?.name ?? "Guest"));
     });
 
     // ---------- Screen sharing: one sharer per meeting ----------
@@ -582,7 +550,7 @@ export function registerSignaling(io: AppServer) {
         room.removedSockets.add(target.id);
         if (target.data.user) room.removedUsers.add(target.data.user.id);
         target.emit("removed");
-        leaveRoom(target);
+        leaveRoom(target); // also drops their LiveKit connection
         console.log(`[room ${room.code}] host removed ${target.id}`);
         return { ok: true };
       }),
@@ -665,6 +633,7 @@ export function registerSignaling(io: AppServer) {
           member.data.handRaisedAt = null;
           void member.leave(room.code);
         }
+        endMedia(room.code);
         console.log(`[room ${room.code}] ended by the host`);
         return { ok: true };
       }),

@@ -2,7 +2,8 @@
  * End-to-end test: accounts, host controls, the lobby, 1-to-1 calls and collaboration.
  *
  * Drives a real Chrome with fake camera/mic devices against the running dev servers.
- * Run `npm run dev` first, then `npm run test:e2e`.
+ * Run `npm run dev` first, then `npm run test:e2e`. Calls go through LiveKit, so server/.env needs
+ * LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET, and the machine a steady internet connection.
  *
  * Environment:
  *   E2E_BASE_URL    client URL (default http://localhost:5173)
@@ -55,6 +56,15 @@ async function assertServerUp() {
 
 const POLL = { polling: 250, timeout: 15000 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Polls an async test until it's true or the time runs out (media through an SFU takes a moment to start). */
+async function until(test, timeout = 15000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    if (await test()) return true;
+    if (Date.now() > end) return false;
+    await sleep(500);
+  }
+}
 const results = [];
 const check = (name, ok, detail = "") => {
   results.push(!!ok);
@@ -127,21 +137,42 @@ const selectByLabel = (page, kind, label) =>
     sel.dispatchEvent(new Event("change", { bubbles: true }));
     return opt.value;
   }, kind, label);
-const senderLabels = (page) =>
+/** Labels of the live tracks this page is sending to LiveKit, by kind. */
+const sending = (page) =>
   page.evaluate(() => {
-    const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    return pc ? Object.fromEntries(pc.getTransceivers().map((t, i) => [["audio", "video", "screen"][i], t.sender.track?.label ?? null])) : null;
+    const out = { audio: [], video: [] };
+    for (const pc of window.__pcs) {
+      if (pc.connectionState === "closed") continue;
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.readyState === "live") out[sender.track.kind].push(sender.track.label);
+      }
+    }
+    return out;
   });
+/** What this page receives (across LiveKit's connections): audio bytes and most video frames decoded. */
 const inbound = (page) =>
   page.evaluate(async () => {
-    const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    if (!pc) return null;
     const out = { audioBytes: 0, frames: 0 };
-    (await pc.getStats()).forEach((r) => {
-      if (r.type === "inbound-rtp" && r.kind === "audio") out.audioBytes = r.bytesReceived;
-      if (r.type === "inbound-rtp" && r.kind === "video") out.frames = Math.max(out.frames, r.framesDecoded ?? 0);
-    });
+    for (const pc of window.__pcs) {
+      if (pc.connectionState !== "connected") continue;
+      (await pc.getStats()).forEach((r) => {
+        if (r.type === "inbound-rtp" && r.kind === "audio") out.audioBytes += r.bytesReceived ?? 0;
+        if (r.type === "inbound-rtp" && r.kind === "video") out.frames = Math.max(out.frames, r.framesDecoded ?? 0);
+      });
+    }
     return out;
+  });
+/** The camera track being sent (fake cameras are labelled fake_device_N; the screen isn't). */
+const cameraSent = (page) =>
+  page.evaluate(() => {
+    for (const pc of window.__pcs) {
+      if (pc.connectionState === "closed") continue;
+      for (const sender of pc.getSenders()) {
+        const t = sender.track;
+        if (t?.kind === "video" && t.readyState === "live" && t.label.startsWith("fake_device")) return t.label;
+      }
+    }
+    return null;
   });
 
 await assertServerUp();
@@ -263,12 +294,20 @@ async function serverChecks() {
     await new Promise((r) => viaToken.once("connect", r));
     const tokenJoin = await joinAs(viaToken, tokenSide, "Hana");
     check("Socket token: identifies the user without a cookie (they're the host)", tokenJoin.status === "joined" && tokenJoin.hostId === viaToken.id);
-    check("Socket: the join reply carries ICE servers", Array.isArray(tokenJoin.ice?.iceServers) && tokenJoin.ice.iceServers.length > 0 && ["all", "relay"].includes(tokenJoin.ice.iceTransportPolicy), JSON.stringify(tokenJoin.ice?.iceServers.map((s) => s.urls)));
+    const claims = tokenJoin.media?.token ? JSON.parse(Buffer.from(tokenJoin.media.token.split(".")[1], "base64url").toString()) : null;
+    check("LiveKit: the join reply carries a media token for this meeting and this socket", /^wss?:\/\//.test(tokenJoin.media?.url ?? "") && claims?.sub === viaToken.id && claims?.video?.room === tokenSide && claims.video.roomJoin === true, tokenJoin.media ? JSON.stringify(claims?.video) : "no media (is LiveKit configured in server/.env?)");
+    check("LiveKit: the token can't send data messages or change metadata, and expires soon", claims?.video?.canPublishData === false && claims.video.canUpdateOwnMetadata === false && claims.exp - Date.now() / 1000 <= 15 * 60);
+    const freshToken = await new Promise((resolve) => viaToken.emit("media-token", resolve));
+    check("LiveKit: members can get a fresh token", typeof freshToken?.token === "string");
     const badToken = connectSocket(SERVER, { transports: ["websocket"], forceNew: true, auth: { token: "nope" } });
     sockets.push(badToken);
     await new Promise((r) => badToken.once("connect", r));
     const badJoin = await joinAs(badToken, tokenSide, "Mallory");
     check("Socket token: a bad token just means guest", badJoin.status === "joined" && badJoin.hostId === viaToken.id);
+    badToken.emit("leave-room");
+    await sleep(200);
+    const leftToken = await new Promise((resolve) => badToken.emit("media-token", resolve));
+    check("LiveKit: nobody outside the meeting gets a token", leftToken === null);
     viaToken.disconnect();
     badToken.disconnect();
 
@@ -346,7 +385,7 @@ async function serverChecks() {
     const listForHost = nextEvent(h, "waiting-list");
     const g2Wait = await joinAs(g2, code, "Greta");
     const list = await listForHost;
-    check("Waiting room: newcomers wait and the host sees them", g2Wait.status === "waiting" && list?.waiting.some((w) => w.id === g2.id && w.name === "Greta" && !w.signedIn));
+    check("Waiting room: newcomers wait (with no media token) and the host sees them", g2Wait.status === "waiting" && !g2Wait.media && list?.waiting.some((w) => w.id === g2.id && w.name === "Greta" && !w.signedIn));
     const waitingHistory = await ask(g2, "chat-history");
     const selfAdmit = await ask(g2, "host:admit", { peerId: g2.id });
     check("Waiting room: someone waiting can't read the chat or let themselves in", waitingHistory.length === 0 && selfAdmit.error === "not-in-room");
@@ -521,14 +560,14 @@ try {
   check("A sees Bob with camera off (avatar shown)", bobTile.hidden && bobTile.hasAvatar, JSON.stringify(bobTile));
   const aliceMuted = await b.evaluate(() => document.querySelectorAll("video")[1].parentElement.innerText.includes("Muted:"));
   check("B sees Alice's muted-mic badge", aliceMuted);
-  const sB1 = await inbound(b);
-  check("B receives Alice's video", sB1?.frames > 0, JSON.stringify(sB1));
-  const sA1 = await inbound(a);
-  check("A receives Bob's audio", sA1?.audioBytes > 0, JSON.stringify(sA1));
+  const bGetsVideo = await until(async () => (await inbound(b)).frames > 0);
+  check("B receives Alice's video", bGetsVideo, JSON.stringify(await inbound(b)));
+  const aGetsAudio = await until(async () => (await inbound(a)).audioBytes > 0);
+  check("A receives Bob's audio", aGetsAudio, JSON.stringify(await inbound(a)));
 
   // ---------- Switching devices mid-call ----------
   const offersBefore = { a: await a.evaluate(() => window.__offers), b: await b.evaluate(() => window.__offers) };
-  const pcBefore = await a.evaluate(() => { window.__pcMark = window.__pcs.find((p) => p.connectionState === "connected"); return window.__pcs.length; });
+  const pcBefore = await a.evaluate(() => window.__pcs.length);
 
   await a.bringToFront(); await a.click("button ::-p-text(Settings)");
   await a.waitForSelector("dialog[open] select[data-device-kind=videoinput]");
@@ -536,17 +575,18 @@ try {
   await selectByLabel(a, "audioinput", "Fake Audio Input 2");
   const sinkId = await selectByLabel(a, "audiooutput", "Fake Audio Output 1");
   const switched = await a.waitForFunction(() => {
-    const pc = window.__pcMark;
-    const labels = Object.fromEntries(pc.getTransceivers().map((t, i) => [["audio", "video", "screen"][i], t.sender.track?.label]));
-    return labels.video === "fake_device_0" && labels.audio === "Fake Audio Input 2" && labels;
-  }, POLL).then((h) => h.jsonValue(), () => null);
-  check("Settings switches camera + mic on the live connection", !!switched, JSON.stringify(switched ?? (await senderLabels(a))));
-  const sameConn = await a.evaluate(() => window.__pcMark.connectionState === "connected");
-  check("Same peer connection stays connected", sameConn && (await a.evaluate(() => window.__pcs.length)) === pcBefore);
+    const live = window.__pcs.flatMap((pc) => (pc.connectionState === "closed" ? [] : pc.getSenders())).map((s) => s.track).filter((t) => t?.readyState === "live");
+    return live.some((t) => t.label === "fake_device_0") && live.some((t) => t.label === "Fake Audio Input 2");
+  }, POLL).then(() => true, () => false);
+  check("Settings switches camera + mic on the live connection", switched, JSON.stringify(await sending(a)));
+  const offersAfterSwitch = { a: await a.evaluate(() => window.__offers), b: await b.evaluate(() => window.__offers) };
+  const sameConn = await a.evaluate(() => window.__pcs.filter((p) => p.connectionState !== "closed").every((p) => p.connectionState === "connected"));
+  check("Switching devices keeps the same connections, with no renegotiation",
+    sameConn && (await a.evaluate(() => window.__pcs.length)) === pcBefore && offersAfterSwitch.a === offersBefore.a && offersAfterSwitch.b === offersBefore.b,
+    JSON.stringify({ offersBefore, offersAfterSwitch }));
   const framesBefore = (await inbound(b)).frames;
-  await sleep(2000);
-  const framesAfter = (await inbound(b)).frames;
-  check("B keeps receiving video after the switch", framesAfter > framesBefore + 20, `${framesBefore} → ${framesAfter}`);
+  const keepsGoing = await until(async () => (await inbound(b)).frames > framesBefore + 20);
+  check("B keeps receiving video after the switch", keepsGoing, `${framesBefore} → ${(await inbound(b)).frames}`);
   const tileSink = await a.evaluate(() => document.querySelectorAll("video")[1].sinkId);
   check("Speaker choice routes remote audio (setSinkId)", tileSink === sinkId, tileSink);
   await a.bringToFront(); await a.keyboard.press("Escape");
@@ -563,21 +603,21 @@ try {
   await a.bringToFront(); await a.click("button[aria-label=Unmute]");
   const unmuted = await b.waitForFunction(() => !document.querySelectorAll("video")[1].parentElement.innerText.includes("Muted:"), POLL).then(() => true, () => false);
   check("Alice unmutes and Bob's view updates", unmuted);
-  const offersAfter = { a: await a.evaluate(() => window.__offers), b: await b.evaluate(() => window.__offers) };
-  check("No renegotiation for any switch or toggle", offersAfter.a === offersBefore.a && offersAfter.b === offersBefore.b, JSON.stringify({ offersBefore, offersAfter }));
 
   // ---------- Unplugging the camera ----------
   await a.evaluate(() => {
-    const t = window.__pcMark.getTransceivers()[1].sender.track;
+    const t = window.__pcs.flatMap((pc) => (pc.connectionState === "closed" ? [] : pc.getSenders())).map((s) => s.track)
+      .find((t) => t?.kind === "video" && t.readyState === "live" && t.label.startsWith("fake_device"));
     window.__unplugged = t;
     t.stop();
     t.dispatchEvent(new Event("ended")); // what the browser fires when a device disappears
   });
-  const recovered = await a.waitForFunction(() => {
-    const t = window.__pcMark.getTransceivers()[1].sender.track;
-    return t && t !== window.__unplugged && t.readyState === "live";
-  }, POLL).then(() => true, () => false);
-  check("Unplugged camera: falls back to another device, call continues", recovered && (await a.evaluate(() => window.__pcMark.connectionState)) === "connected");
+  const recovered = await a.waitForFunction(() => window.__pcs.some((pc) => pc.connectionState !== "closed" && pc.getSenders().some((s) => {
+    const t = s.track;
+    return t && t !== window.__unplugged && t.kind === "video" && t.readyState === "live" && t.label.startsWith("fake_device");
+  })), POLL).then(() => true, () => false);
+  const bobStillSeesAlice = await b.waitForFunction(() => document.querySelector("[data-tile=Alice] video")?.videoWidth > 0, POLL).then(() => true, () => false);
+  check("Unplugged camera: falls back to another device, call continues", recovered && bobStillSeesAlice, String(await cameraSent(a)));
 
   // ---------- Room full ----------
   const c = await newPage(guest, "C");
@@ -607,11 +647,11 @@ try {
   await a.waitForFunction(() => document.querySelector("video")?.videoWidth > 0, POLL);
   await a.bringToFront(); await a.click("button[type=submit]");
   const reconnected = await Promise.all([a, b].map((p) =>
-    p.waitForFunction(() => document.querySelectorAll("video").length === 2 && window.__pcs.some((pc) => pc.connectionState === "connected"), POLL)
+    p.waitForFunction(() => document.querySelectorAll("video").length === 2 && window.__pcs.some((pc) => pc.connectionState === "connected"), { polling: 250, timeout: 30000 })
       .then(() => true, () => false)));
-  check("Alice can rejoin and both reconnect", reconnected.every(Boolean));
+  const rejoinDetail = async (p) => p.evaluate(() => ({ videos: document.querySelectorAll("video").length, pcs: window.__pcs.map((pc) => pc.connectionState), error: document.querySelector("[data-testid=media-error]")?.innerText }));
+  check("Alice can rejoin and both reconnect", reconnected.every(Boolean), JSON.stringify({ a: await rejoinDetail(a), b: await rejoinDetail(b) }));
   // ---------- Collaboration: share while others chat, raise hands and talk ----------
-  const offersBeforeShare = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
   await a.bringToFront(); await a.click("button[aria-label=Present]");
   const aPresenting = await a.waitForSelector("::-p-text(You're presenting to everyone)", POLL).then(() => true, () => false);
   check("Present: sharer sees they're presenting", aPresenting);
@@ -625,12 +665,9 @@ try {
   check("Present: camera tiles move to the side strip", strip);
   const bShareBtn = await b.$eval("button[aria-label=Present]", (el) => ({ disabled: el.disabled, title: el.title }));
   check("Present: others can't share at the same time", bShareBtn.disabled && bShareBtn.title === "Alice is presenting", JSON.stringify(bShareBtn));
-  const aSlots = await a.evaluate(() => {
-    const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    const [, cam, scr] = pc.getTransceivers();
-    return { camera: cam.sender.track?.readyState, screen: scr.sender.track?.label ?? null };
-  });
-  check("Present: camera keeps running alongside the screen track", aSlots.camera === "live" && /screen/.test(aSlots.screen ?? ""), JSON.stringify(aSlots));
+  const aSlots = await sending(a);
+  check("Present: camera keeps running alongside the screen track",
+    aSlots.video.some((l) => l.startsWith("fake_device")) && aSlots.video.some((l) => /screen/i.test(l)), JSON.stringify(aSlots));
 
   // Chat while presenting.
   await a.bringToFront(); await a.click("button[aria-label=Chat]");
@@ -719,8 +756,8 @@ try {
 
   // Stop with the browser's own "Stop sharing" button (it ends the track).
   await a.evaluate(() => {
-    const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    const t = pc.getTransceivers()[2].sender.track;
+    const t = window.__pcs.flatMap((pc) => (pc.connectionState === "closed" ? [] : pc.getSenders())).map((s) => s.track)
+      .find((t) => t?.kind === "video" && t.readyState === "live" && /screen/i.test(t.label));
     t.stop();
     t.dispatchEvent(new Event("ended"));
   });
@@ -728,56 +765,65 @@ try {
   await b.bringToFront();
   const bStopped = await b.waitForFunction(() => !document.body.innerText.includes("is presenting") && !document.querySelector("[data-tile=\"Alice's screen\"]"), POLL).then(() => true, () => false);
   check("Stop sharing (browser button): spotlight closes for everyone", aStopped && bStopped);
-  const afterStop = await a.evaluate(() => {
-    const pc = window.__pcs.find((p) => p.connectionState === "connected");
-    const [, cam, scr] = pc.getTransceivers();
-    return { camera: cam.sender.track?.readyState, screen: scr.sender.track };
-  });
-  check("Stop sharing: camera is unaffected", afterStop.camera === "live" && afterStop.screen === null, JSON.stringify(afterStop));
-  const offersAfterShare = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
-  check("Sharing needs no renegotiation", JSON.stringify(offersBeforeShare) === JSON.stringify(offersAfterShare));
+  const afterStop = await sending(a);
+  check("Stop sharing: camera is unaffected", afterStop.video.some((l) => l.startsWith("fake_device")) && !afterStop.video.some((l) => /screen/i.test(l)), JSON.stringify(afterStop));
   check("Present: Bob can share once Alice has stopped", !(await b.$eval("button[aria-label=Present]", (el) => el.disabled)));
 
   // ---------- Reliability ----------
   const quality = await a.waitForSelector("[data-tile=Bob] [data-quality]", POLL).then((el) => el.evaluate((e) => ({ level: e.dataset.quality, title: e.title })), () => null);
-  check("Quality: Bob's tile shows connection quality from getStats", ["good", "fair", "poor"].includes(quality?.level) && /packet loss/.test(quality.title), JSON.stringify(quality));
+  check("Quality: Bob's tile shows connection quality from LiveKit's stats", ["good", "fair", "poor"].includes(quality?.level) && /packet loss/.test(quality.title), JSON.stringify(quality));
 
-  // Pretend both ends saw the connection fail: the original offerer restarts ICE.
-  const offersBeforeRestart = await Promise.all([a, b].map((p) => p.evaluate(() => window.__offers)));
-  const failConnection = (p) => p.evaluate(() => {
-    const pc = window.__pcs.find((x) => x.connectionState === "connected");
-    window.__failedPc = pc;
-    Object.defineProperty(pc, "connectionState", { get: () => "failed", configurable: true });
-    pc.dispatchEvent(new Event("connectionstatechange"));
+  // Alice's connection to LiveKit drops and comes back, as on a network change.
+  await a.evaluate(() => {
+    window.__sawReconnecting = false;
+    new MutationObserver(() => {
+      if (document.querySelector("[data-tile=Bob]")?.innerText.includes("Reconnecting…")) window.__sawReconnecting = true;
+    }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
   });
-  await failConnection(a);
-  await failConnection(b);
-  const reconnectingShown = await Promise.all([
-    a.waitForFunction(() => document.querySelector("[data-tile=Bob]")?.innerText.includes("Reconnecting…"), POLL).then(() => true, () => false),
-    b.waitForFunction(() => document.querySelector("[data-tile=Alice]")?.innerText.includes("Reconnecting…"), POLL).then(() => true, () => false),
-  ]);
-  check("ICE: a failed connection shows Reconnecting… on the tile", reconnectingShown.every(Boolean));
-  const restarted = await Promise.race([
-    a.waitForFunction((n) => window.__offers > n, POLL, offersBeforeRestart[0]).then(() => true, () => false),
-    b.waitForFunction((n) => window.__offers > n, POLL, offersBeforeRestart[1]).then(() => true, () => false),
-  ]);
-  check("ICE: one side sends an ICE-restart offer", restarted);
-  await sleep(1500); // let the restart offer/answer finish
-  const recover = (p) => p.evaluate(() => {
-    const pc = window.__failedPc;
-    delete pc.connectionState; // back to the real state
-    pc.dispatchEvent(new Event("connectionstatechange"));
-    return pc.connectionState;
+  await a.evaluate(() => window.__livekitRoom.simulateScenario("full-reconnect"));
+  const lkRecovered = await a.waitForFunction(() => {
+    const tile = document.querySelector("[data-tile=Bob]");
+    return window.__sawReconnecting && tile?.dataset.connection === "connected" && tile.querySelector("video")?.videoWidth > 0;
+  }, { polling: 250, timeout: 30000 }).then(() => true, () => false);
+  check("LiveKit drop: Reconnecting… shows on the tile, then the call recovers", lkRecovered, JSON.stringify(await a.evaluate(() => ({ saw: window.__sawReconnecting, state: document.querySelector("[data-tile=Bob]")?.dataset.connection }))));
+  // Alice republishes after the drop, so Bob's frame count can restart: count from the latest sample.
+  let lastFrames = (await inbound(b)).frames;
+  let gained = 0;
+  const bobStillGets = await until(async () => {
+    const now = (await inbound(b)).frames;
+    gained += Math.max(0, now - lastFrames);
+    lastFrames = now;
+    return gained > 10;
   });
-  const realStates = [await recover(a), await recover(b)];
-  const iceRecovered = await Promise.all([
-    a.waitForFunction(() => document.querySelector("[data-tile=Bob]")?.dataset.connection === "connected", POLL).then(() => true, () => false),
-    b.waitForFunction(() => document.querySelector("[data-tile=Alice]")?.dataset.connection === "connected", POLL).then(() => true, () => false),
-  ]);
-  check("ICE: after the restart the same connection carries on and the notice clears", iceRecovered.every(Boolean) && realStates.every((st) => st === "connected"), JSON.stringify(realStates));
-  const restartFrames = (await inbound(b)).frames;
-  await sleep(1500);
-  check("ICE: video keeps flowing after the restart", (await inbound(b)).frames > restartFrames + 10);
+  check("LiveKit drop: Bob keeps receiving Alice's video", bobStillGets, `${gained} new frames`);
+
+  // Networks that block direct connections: everything goes through LiveKit's TURN servers.
+  // Bob's LiveKit connection drops for good; he gets a fresh token and rejoins relay-only.
+  await b.evaluate(() => { localStorage.setItem("huddlr:forceRelay", "1"); void window.__livekitRoom.disconnect(false); });
+  const overRelay = await b.waitForFunction(() => {
+    const tile = document.querySelector("[data-tile=Alice]");
+    return tile?.dataset.connection === "connected" && tile.querySelector("video")?.videoWidth > 0 && /TURN relay/.test(tile.querySelector("[data-quality]")?.title ?? "");
+  }, { polling: 500, timeout: 60000 }).then(() => true, () => false);
+  const relayDetail = await b.evaluate(async () => {
+    const tile = document.querySelector("[data-tile=Alice]");
+    const pairs = [];
+    for (const pc of window.__pcs) {
+      if (pc.connectionState === "closed") continue;
+      const stats = await pc.getStats();
+      stats.forEach((r) => {
+        if (r.type === "transport" && r.selectedCandidatePairId) {
+          const local = stats.get(stats.get(r.selectedCandidatePairId)?.localCandidateId);
+          pairs.push(`${local?.candidateType}/${local?.relayProtocol ?? local?.protocol}`);
+        }
+      });
+    }
+    return { title: tile?.querySelector("[data-quality]")?.title, state: tile?.dataset.connection, pairs };
+  });
+  check("Strict networks: media relayed through TURN, the call still works",
+    overRelay && relayDetail.pairs.length > 0 && relayDetail.pairs.every((p) => p.startsWith("relay")), JSON.stringify(relayDetail));
+  const aliceSeesRelayedBob = await a.waitForFunction(() => document.querySelector("[data-tile=Bob] video")?.videoWidth > 0, POLL).then(() => true, () => false);
+  check("Strict networks: Alice sees Bob again too", aliceSeesRelayedBob);
+  await b.evaluate(() => localStorage.removeItem("huddlr:forceRelay"));
 
   // Drop Bob's server connection: he rejoins and the call is rebuilt.
   const bobPcsBefore = await b.evaluate(() => window.__pcs.length);
@@ -792,7 +838,11 @@ try {
     const v = tile?.querySelector("video");
     return tile?.dataset.connection === "connected" && v && v.videoWidth > 0;
   }, POLL).then(() => true, () => false);
-  check("Socket drop: Alice sees Bob again, with video", aliceSeesBob);
+  check("Socket drop: Alice sees Bob again, with video", aliceSeesBob, JSON.stringify(await a.evaluate(() => {
+    const tile = document.querySelector("[data-tile=Bob]");
+    const v = tile?.querySelector("video");
+    return { state: tile?.dataset.connection, width: v?.videoWidth, tracks: v?.srcObject?.getTracks().map((t) => `${t.kind}:${t.readyState}`), remotes: [...(window.__livekitRoom?.remoteParticipants.values() ?? [])].map((p) => `${p.identity}:${[...p.trackPublications.values()].map((t) => t.source + (t.track ? "+" : "-")).join(",")}`) };
+  })) + " bob sends " + JSON.stringify(await sending(b)));
   check("Socket drop: the server-reconnecting notice is gone", !(await b.$("[data-testid=server-reconnecting]")));
 
   await b.close({ runBeforeUnload: true });

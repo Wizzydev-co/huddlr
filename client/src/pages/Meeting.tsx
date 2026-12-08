@@ -14,7 +14,7 @@ import { useActiveSpeaker, type AudioSource } from "../hooks/useActiveSpeaker";
 import { useChat } from "../hooks/useChat";
 import type { LocalMedia } from "../hooks/useLocalMedia";
 import { canShareScreen, useScreenShare } from "../hooks/useScreenShare";
-import { useWebRTC, type CallStatus } from "../hooks/useWebRTC";
+import { useCall, type CallStatus } from "../hooks/useCall";
 import { useAuth } from "../lib/auth";
 
 type Panel = "chat" | "people" | null;
@@ -31,7 +31,7 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
   const micOn = media.audioEnabled && !!media.audioTrack;
   const camOn = media.videoEnabled && !!media.videoTrack;
 
-  const rtc = useWebRTC({
+  const rtc = useCall({
     roomId,
     name,
     audioTrack: media.audioTrack,
@@ -233,6 +233,12 @@ export default function Meeting({ roomId, media, name }: { roomId: string; media
                 Stop presenting
               </button>
             )}
+          </div>
+        )}
+
+        {rtc.mediaError && (
+          <div role="alert" data-testid="media-error" className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm">
+            {rtc.mediaError}
           </div>
         )}
 

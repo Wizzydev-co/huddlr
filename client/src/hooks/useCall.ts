@@ -328,8 +328,9 @@ export function useCall(options: UseCallOptions): UseCallResult {
       try {
         await room.connect(access.url, access.token, forceRelay() ? { rtcConfig: { iceTransportPolicy: "relay" } } : undefined);
       } catch (err) {
-        console.error("[livekit] couldn't connect", err);
+        // A connection we replaced or left on purpose is cancelled: nothing went wrong.
         if (!thisRoom()) return;
+        console.error("[livekit] couldn't connect", err);
         roomRef.current = null;
         setMediaError("Couldn't connect audio and video. Check your connection and try rejoining.");
         patchAll(() => ({ connection: "failed" }));

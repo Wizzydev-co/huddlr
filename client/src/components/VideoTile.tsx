@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ConnectionQuality, PeerConnectionState } from "../hooks/useCall";
 import { HandIcon, MicOffIcon } from "./Icons";
 
@@ -82,13 +82,41 @@ export default function VideoTile({
   children,
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  // The browser refused to play this tile with sound until the user taps (autoplay rules).
+  const [soundBlocked, setSoundBlocked] = useState(false);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     video.srcObject = stream;
-    if (stream) video.play().catch(() => {}); // autoplay may be deferred until a user gesture
-  }, [stream]);
+    setSoundBlocked(false);
+    if (!stream) return;
+    video.muted = muted;
+    video.play().catch((err: unknown) => {
+      if (muted || (err as DOMException)?.name !== "NotAllowedError" || video.srcObject !== stream) return;
+      // Phones and some browsers only allow muted autoplay: show the picture now, sound after a tap.
+      video.muted = true;
+      video.play().catch(() => {});
+      setSoundBlocked(true);
+    });
+  }, [stream, muted]);
+
+  // Any tap or key press anywhere counts as permission to play sound.
+  useEffect(() => {
+    if (!soundBlocked) return;
+    const unblock = () => {
+      const video = videoRef.current;
+      if (!video) return;
+      video.muted = false;
+      video.play().then(() => setSoundBlocked(false), () => { video.muted = true; });
+    };
+    document.addEventListener("pointerdown", unblock, true);
+    document.addEventListener("keydown", unblock, true);
+    return () => {
+      document.removeEventListener("pointerdown", unblock, true);
+      document.removeEventListener("keydown", unblock, true);
+    };
+  }, [soundBlocked]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -116,6 +144,15 @@ export default function VideoTile({
           mirrored ? "-scale-x-100" : ""
         } ${hasVideo ? "" : "invisible"}`}
       />
+      {soundBlocked && (
+        <button
+          type="button"
+          data-testid="tap-for-sound"
+          className="absolute right-2 top-2 z-10 rounded-md bg-accent px-2.5 py-1.5 text-xs font-semibold text-surface shadow hover:bg-accent-hover"
+        >
+          Tap to turn on sound
+        </button>
+      )}
       {!hasVideo && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
           <span className="flex h-16 w-16 items-center justify-center rounded-full bg-surface-overlay text-2xl font-semibold text-text-muted">
